@@ -23,6 +23,7 @@ from meta_publisher import (
 from publishing_store import PublishingStore
 
 TokenResolver = Callable[[str], str]
+# Default secrets path next to this file; also try the project working directory
 DEFAULT_LOCAL_SECRETS_PATH = Path(__file__).with_name(".streamlit") / "secrets.toml"
 
 
@@ -34,6 +35,10 @@ def resolve_token_from_runtime(credential_ref: str) -> str:
     Streamlit app can use the same credential reference without copying tokens into
     SQLite. The token value is never printed or returned anywhere except to the
     in-process publisher call.
+
+    This resolver also attempts a fallback path at the current working directory
+    (Path.cwd()/.streamlit/secrets.toml) because some local runs start the worker
+    with a different CWD than the module location.
     """
 
     ref = str(credential_ref or "").strip()
@@ -42,13 +47,26 @@ def resolve_token_from_runtime(credential_ref: str) -> str:
     environment_value = str(os.getenv(ref, "") or "").strip()
     if environment_value:
         return environment_value
-    try:
-        with DEFAULT_LOCAL_SECRETS_PATH.open("rb") as handle:
-            secrets = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
-        return ""
-    value = secrets.get(ref) if isinstance(secrets, Mapping) else None
-    return str(value or "").strip()
+
+    # Try candidate secrets file locations in order; do not expose token contents.
+    candidates = [
+        DEFAULT_LOCAL_SECRETS_PATH,
+        Path.cwd() / ".streamlit" / "secrets.toml",
+    ]
+    for candidate in candidates:
+        try:
+            if not candidate.exists():
+                continue
+            with candidate.open("rb") as handle:
+                secrets = tomllib.load(handle)
+        except (OSError, tomllib.TOMLDecodeError):
+            # Try the next candidate silently
+            continue
+        if isinstance(secrets, Mapping):
+            value = secrets.get(ref)
+            if value and str(value).strip():
+                return str(value).strip()
+    return ""
 
 
 # Backward-compatible name for callers/tests that imported the original helper.
@@ -73,6 +91,13 @@ def dispatch_claimed_job(
     credential_ref = str(connection.get("credential_ref") or "").strip()
     token = token_resolver(credential_ref)
     if not token:
+        # Non-sensitive log for local/manual runs to aid debugging. Do NOT print token values.
+        try:
+            print(
+                f"publishing_worker: job {job.get('id')} - missing runtime token for credential ref '{credential_ref}'"
+            )
+        except Exception:
+            pass
         return store.mark_failed(
             str(job["id"]),
             error_code="META_TOKEN_MISSING",
