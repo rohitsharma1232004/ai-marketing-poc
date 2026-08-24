@@ -1866,6 +1866,35 @@ def render_meta_publishing_panel(
         ]
         st.dataframe(display_jobs, use_container_width=True, hide_index=True)
 
+        # Diagnostic: preview which queued jobs would be claimed by the worker now
+        if st.button("Simulate claim (preview due jobs)", key=f"simulate_claim_{campaign['id']}"):
+            try:
+                cutoff = normalize_scheduled_for(None)
+            except Exception as e:
+                st.error(f"Could not compute now cutoff: {e}")
+            else:
+                with store._new_connection() as conn:
+                    rows = conn.execute(
+                        "SELECT id,post_number,platform,scheduled_for FROM publication_jobs "
+                        "WHERE campaign_id=? AND status='queued' AND scheduled_for<=? "
+                        "ORDER BY scheduled_for ASC,created_at ASC LIMIT ?",
+                        (campaign["id"], cutoff, 20),
+                    ).fetchall()
+                preview = [
+                    {
+                        "Job ID": r["id"],
+                        "Post": r["post_number"],
+                        "Platform": str(r["platform"]).title(),
+                        "Scheduled (UTC)": r["scheduled_for"],
+                    }
+                    for r in rows
+                ]
+                st.write(f"Preview {len(preview)} due job(s) (cutoff {cutoff})")
+                if preview:
+                    st.dataframe(preview, use_container_width=True, hide_index=True)
+                else:
+                    st.info("No queued jobs due at or before now (UTC).")
+
     st.markdown("#### Queue Approved Image Posts")
     st.caption(
         "Instagram requires the approved creative to be on a public HTTPS URL at publish "
