@@ -4,6 +4,7 @@ import re
 import sqlite3
 import zipfile
 from datetime import datetime, timedelta, timezone
+IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
@@ -1951,25 +1952,25 @@ def render_meta_publishing_panel(
             )
         timing = st.radio(
             "Timing",
-            ("Publish now", "Schedule UTC"),
+            ("Publish now", "Schedule IST"),
             horizontal=True,
             key=f"publish_timing_{calendar['id']}_{post_number}",
         )
         scheduled_for = None
-        if timing == "Schedule UTC":
+        if timing == "Schedule IST":
             date_col, time_col = st.columns(2)
             with date_col:
                 scheduled_date = st.date_input(
-                    "Publish Date (UTC)",
+                    "Publish Date (IST)",
                     key=f"publish_date_{calendar['id']}_{post_number}",
                 )
             with time_col:
                 scheduled_time = st.time_input(
-                    "Publish Time (UTC)",
+                    "Publish Time (IST)",
                     key=f"publish_time_{calendar['id']}_{post_number}",
                 )
             scheduled_for = datetime.combine(
-                scheduled_date, scheduled_time, tzinfo=timezone.utc
+                scheduled_date, scheduled_time, tzinfo=IST
             )
 
         if st.button(
