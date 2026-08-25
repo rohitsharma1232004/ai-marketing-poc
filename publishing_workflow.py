@@ -167,8 +167,11 @@ def validate_publishable_image(
             "Facebook image publishing requires a Senior-approved PNG or JPEG creative."
         )
     if not platform_is_allowed(post.get("Platform", ""), target):
+        approved_platform = str(post.get("Platform", "")).strip() or "<empty>"
         raise PublishingEligibilityError(
-            f"The approved post is not assigned to {target.title()}."
+            f"The approved post is not assigned to {target.title()}. "
+            f"Approved Platform value is '{approved_platform}'. "
+            f"Set it to '{target.title()}' or 'Instagram and Facebook' (for both) and try again."
         )
 
     caption = post.get("Caption", "").strip()
