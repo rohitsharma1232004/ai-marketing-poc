@@ -1,8 +1,10 @@
+import copy
 import unittest
 
 from content_package import CONTENT_PACKAGE_HEADERS, CONTENT_STATUS_READY
 from revision_logic import (
     REVISION_FIELDS,
+    apply_marketing_draft_edits,
     build_field_revision_prompt,
     build_selected_post_revision_prompt,
     list_reviewable_posts,
@@ -109,6 +111,98 @@ class RevisionLogicTests(unittest.TestCase):
         self.assertEqual(merged[2][:6], ROWS[2][:6])
         self.assertEqual(merged[1][6], "Lead CTA 1")
         self.assertEqual(merged[2][6], "Lead CTA 2")
+
+    def test_non_contiguous_selected_posts_are_order_safe_and_non_mutating(self):
+        third = PACKAGE_ROWS[1].copy()
+        third[4:9] = ["Third idea", "third keyword", "Third CTA", "Third caption", "Third script"]
+        rows = [*copy.deepcopy(PACKAGE_ROWS), [PREFIX + "Week 2"], third]
+        source = copy.deepcopy(rows)
+        targets = [1, 4]
+        prompt = build_field_revision_prompt(
+            headers=CONTENT_PACKAGE_HEADERS,
+            current_rows=[rows[index] for index in targets],
+            fields_to_change=["CTA", "Caption"],
+            senior_feedback="Make both posts more direct.",
+        )
+        self.assertIn("exactly 2 content row(s)", prompt)
+        self.assertLess(prompt.index("Old idea"), prompt.index("Third idea"))
+        revised = [copy.deepcopy(rows[index]) for index in targets]
+        revised[0][6:8] = ["Revised CTA 1", "Revised caption 1"]
+        revised[1][6:8] = ["Revised CTA 3", "Revised caption 3"]
+        for row in revised:
+            row[0:4] = ["wrong"] * 4
+            row[-1] = "wrong status"
+        merged = merge_revised_fields(
+            rows, target_row_indices=targets, revised_rows=revised,
+            fields_to_change=["CTA", "Caption"], headers=CONTENT_PACKAGE_HEADERS,
+        )
+        self.assertEqual(rows, source)
+        self.assertEqual([merged[0], merged[2], merged[3]], [source[0], source[2], source[3]])
+        self.assertEqual(merged[1][0:4] + merged[1][-1:], source[1][0:4] + source[1][-1:])
+        self.assertEqual(merged[4][0:4] + merged[4][-1:], source[4][0:4] + source[4][-1:])
+        self.assertEqual(merged[1][6:8], ["Revised CTA 1", "Revised caption 1"])
+        self.assertEqual(merged[4][6:8], ["Revised CTA 3", "Revised caption 3"])
+
+    def test_selected_post_merge_rejects_duplicate_and_mismatched_targets(self):
+        with self.assertRaisesRegex(ValueError, "unique"):
+            merge_revised_fields(
+                PACKAGE_ROWS,
+                target_row_indices=[1, 1],
+                revised_rows=[PACKAGE_ROWS[1], PACKAGE_ROWS[1]],
+                fields_to_change=["CTA"],
+                headers=CONTENT_PACKAGE_HEADERS,
+            )
+        with self.assertRaisesRegex(ValueError, "row count"):
+            merge_revised_fields(
+                PACKAGE_ROWS,
+                target_row_indices=[1, 2],
+                revised_rows=[PACKAGE_ROWS[1]],
+                fields_to_change=["CTA"],
+                headers=CONTENT_PACKAGE_HEADERS,
+            )
+
+    def test_marketing_draft_edits_copy_fields_without_mutating_calendar(self):
+        source = copy.deepcopy(PACKAGE_ROWS)
+        edited = apply_marketing_draft_edits(
+            PACKAGE_ROWS,
+            headers=CONTENT_PACKAGE_HEADERS,
+            draft_edits={
+                1: {"CTA": "  DM | HOME  ", "Caption": "  A sharper   caption  "},
+                2: {"SEO Keyword Focus": "buyer intent keyword"},
+            },
+            week_heading_prefix=PREFIX,
+        )
+        self.assertEqual(PACKAGE_ROWS, source)
+        self.assertEqual(edited[0], source[0])
+        self.assertEqual(edited[1][6:8], ["DM / HOME", "A sharper caption"])
+        self.assertEqual(edited[2][5], "buyer intent keyword")
+        self.assertEqual(edited[1][:6] + edited[1][8:], source[1][:6] + source[1][8:])
+        self.assertEqual(edited[2][:5] + edited[2][6:], source[2][:5] + source[2][6:])
+
+    def test_marketing_draft_edits_reject_unsafe_or_inapplicable_changes(self):
+        cases = (
+            ({}, ValueError, "at least one"),
+            ({True: {"CTA": "New"}}, TypeError, "integers"),
+            ({99: {"CTA": "New"}}, ValueError, "outside"),
+            ({1: {"Platform": "LinkedIn"}}, ValueError, "Unsupported"),
+            ({1: {"Caption": "   "}}, ValueError, "must not be empty"),
+            ({2: {"Reel Script": "Invented script"}}, ValueError, "must remain"),
+        )
+        for edits, error_type, message in cases:
+            with self.subTest(edits=edits), self.assertRaisesRegex(error_type, message):
+                apply_marketing_draft_edits(
+                    PACKAGE_ROWS,
+                    headers=CONTENT_PACKAGE_HEADERS,
+                    draft_edits=edits,
+                    week_heading_prefix=PREFIX,
+                )
+        with self.assertRaisesRegex(ValueError, "Unavailable"):
+            apply_marketing_draft_edits(
+                ROWS,
+                headers=HEADERS,
+                draft_edits={1: {"Caption": "Legacy calendars have no caption"}},
+                week_heading_prefix=PREFIX,
+            )
 
     def test_field_prompt_includes_senior_and_team_instructions(self):
         prompt = build_field_revision_prompt(

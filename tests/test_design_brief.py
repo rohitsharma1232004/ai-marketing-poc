@@ -1,3 +1,4 @@
+import copy
 import json
 
 import pytest
@@ -7,8 +8,11 @@ from design_brief import (
     DESIGN_STATUS_LOCKED,
     DESIGN_STATUS_NOT_GENERATED,
     build_design_brief_prompt,
+    build_design_brief_revision_prompt,
     display_design_brief_sections,
+    editable_design_brief_fields,
     list_design_source_posts,
+    merge_design_brief_fields,
     normalize_design_brief,
     parse_design_brief_response,
 )
@@ -121,6 +125,106 @@ def test_parse_valid_format_specific_response():
     parsed = parse_design_brief_response(payload, source_posts=posts)
     assert parsed[0]["format_details"]["image_direction"]
     assert len(parsed[1]["format_details"]["scene_plan"]) == 3
+
+
+def test_editable_design_brief_fields_are_format_aware_and_canonical():
+    image_fields = editable_design_brief_fields(image_brief())
+    reel_fields = editable_design_brief_fields(reel_brief())
+    assert image_fields[:2] == ("creative_objective", "main_headline")
+    assert image_fields[-1] == "image_direction"
+    assert "scene_plan" not in image_fields
+    assert reel_fields[-4:] == (
+        "scene_plan", "b_roll", "transitions", "thumbnail_idea",
+    )
+    assert "image_direction" not in reel_fields
+
+
+def test_merge_design_brief_fields_changes_only_selected_fields_and_is_pure():
+    current = reel_brief()
+    original = copy.deepcopy(current)
+    replacement = copy.deepcopy(current)
+    replacement["main_headline"] = "A Sharper Site Visit Checklist"
+    replacement["visual_style"] = "Model tried to replace protected style."
+    replacement["format_details"]["scene_plan"] = [
+        "New hook", "Three checks", "Save CTA",
+    ]
+    replacement["format_details"]["transitions"] = "Wrong protected value."
+    merged = merge_design_brief_fields(
+        current,
+        replacement,
+        fields_to_change=["main_headline", "scene_plan"],
+    )
+    assert current == original
+    assert merged["main_headline"] == "A Sharper Site Visit Checklist"
+    assert merged["format_details"]["scene_plan"] == [
+        "New hook", "Three checks", "Save CTA",
+    ]
+    assert merged["visual_style"] == original["visual_style"]
+    assert merged["format_details"]["transitions"] == original["format_details"]["transitions"]
+
+
+def test_design_brief_field_merge_rejects_invalid_selection_and_binding():
+    with pytest.raises(ValueError, match="at least one"):
+        merge_design_brief_fields(image_brief(), image_brief(), fields_to_change=[])
+    with pytest.raises(ValueError, match="Unsupported"):
+        merge_design_brief_fields(
+            image_brief(), image_brief(), fields_to_change=["scene_plan"]
+        )
+    wrong_post = image_brief()
+    wrong_post["post_number"] = 2
+    with pytest.raises(ValueError, match="post_number"):
+        merge_design_brief_fields(
+            image_brief(), wrong_post, fields_to_change=["main_headline"]
+        )
+
+
+def test_revision_prompt_and_parser_bind_nonfirst_post_to_approved_source():
+    posts = list_design_source_posts(HEADERS, ROWS, week_heading_prefix=PREFIX)
+    approved = copy.deepcopy(posts[1])
+    approved["content"]["Content Status"] = "must not enter prompt"
+    prompt, source_posts = build_design_brief_revision_prompt(
+        reel_brief(),
+        approved,
+        fields_to_change=["scene_plan", "thumbnail_idea"],
+        revision_instructions="Simplify the sequence and cover.",
+        client_metadata={"business": "Real Estate"},
+        brand_context="Use navy and amber.",
+    )
+    assert source_posts[0]["post_number"] == 2
+    assert "Keep post_number 2" in prompt
+    assert "scene_plan, thumbnail_idea" in prompt
+    assert "Explain site visit checks" in prompt
+    assert "Use navy and amber" in prompt
+    assert "must not enter prompt" not in prompt
+    payload = json.dumps({"design_briefs": [reel_brief()]})
+    parsed = parse_design_brief_response(payload, source_posts=source_posts)
+    assert parsed[0]["post_number"] == 2
+
+
+def test_revision_prompt_rejects_wrong_binding_and_bad_requests():
+    posts = list_design_source_posts(HEADERS, ROWS, week_heading_prefix=PREFIX)
+    wrong = copy.deepcopy(posts[1])
+    wrong["post_number"] = 1
+    with pytest.raises(ValueError, match="approved post"):
+        build_design_brief_revision_prompt(
+            reel_brief(), wrong, fields_to_change=["scene_plan"],
+            revision_instructions="Simplify it.",
+        )
+    with pytest.raises(TypeError, match="list"):
+        build_design_brief_revision_prompt(
+            reel_brief(), posts[1], fields_to_change="scene_plan",
+            revision_instructions="Simplify it.",
+        )
+    with pytest.raises(ValueError, match="at least one"):
+        build_design_brief_revision_prompt(
+            reel_brief(), posts[1], fields_to_change=[],
+            revision_instructions="Simplify it.",
+        )
+    with pytest.raises(ValueError, match="must not be empty"):
+        build_design_brief_revision_prompt(
+            reel_brief(), posts[1], fields_to_change=["scene_plan"],
+            revision_instructions="   ",
+        )
 
 
 def test_wrong_format_or_extra_detail_is_rejected():

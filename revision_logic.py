@@ -8,6 +8,7 @@ from typing import Any
 from content_package import (
     CONTENT_PACKAGE_HEADERS,
     LEGACY_CALENDAR_HEADERS,
+    REEL_SCRIPT_NOT_APPLICABLE,
     REEL_SCRIPT_FORMATS,
     REVISION_FIELDS,
     require_supported_calendar_headers,
@@ -47,6 +48,60 @@ def list_reviewable_posts(
             }
         )
     return posts
+
+
+def apply_marketing_draft_edits(
+    rows: Sequence[Sequence[Any]],
+    *,
+    headers: Sequence[str],
+    draft_edits: Mapping[int, Mapping[str, Any]],
+    week_heading_prefix: str,
+) -> list[list[str]]:
+    '''Apply manual content edits without changing calendar structure.'''
+    header_values = list(require_supported_calendar_headers(headers))
+    if not isinstance(draft_edits, Mapping):
+        raise TypeError('draft_edits must be a mapping.')
+    if not draft_edits:
+        raise ValueError('Make at least one draft change before saving.')
+    posts = list_reviewable_posts(
+        rows,
+        week_heading_prefix=week_heading_prefix,
+        expected_columns=len(header_values),
+    )
+    by_number = {item['post_number']: item for item in posts}
+    format_index = header_values.index('Format')
+    output = [list(map(str, row)) for row in rows]
+    for post_number, fields in draft_edits.items():
+        if not isinstance(post_number, int) or isinstance(post_number, bool):
+            raise TypeError('Draft post numbers must be integers.')
+        if post_number not in by_number:
+            raise ValueError(f'Post {post_number} is outside this calendar.')
+        if not isinstance(fields, Mapping) or not fields:
+            raise ValueError(f'Post {post_number} has no changed fields.')
+        unknown = set(fields).difference(REVISION_FIELDS)
+        if unknown:
+            raise ValueError(
+                'Unsupported draft field(s): ' + ', '.join(sorted(unknown)) + '.'
+            )
+        unavailable = set(fields).difference(header_values)
+        if unavailable:
+            raise ValueError(
+                'Unavailable draft field(s): ' + ', '.join(sorted(unavailable)) + '.'
+            )
+        row_index = by_number[post_number]['row_index']
+        current = output[row_index]
+        is_reel = current[format_index].strip().casefold() in REEL_SCRIPT_FORMATS
+        for field, value in fields.items():
+            if field == 'Reel Script' and not is_reel:
+                raise ValueError(
+                    f'Post {post_number} Reel Script must remain '
+                    f'{REEL_SCRIPT_NOT_APPLICABLE}.'
+                )
+            cleaned = ' '.join(str(value).split()).replace('|', '/')
+            if not cleaned:
+                raise ValueError(f'Post {post_number} {field} must not be empty.')
+            current[header_values.index(field)] = cleaned
+    return output
 
 
 def normalize_revision_fields(fields: Sequence[str]) -> tuple[str, ...]:

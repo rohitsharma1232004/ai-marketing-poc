@@ -282,6 +282,127 @@ def normalize_design_brief(
     return normalized
 
 
+def editable_design_brief_fields(value: Mapping[str, Any]) -> tuple[str, ...]:
+    '''Return the canonical manual/AI-editable fields for one normalized brief.'''
+    normalized = normalize_design_brief(value)
+    key = _format_key(normalized['format'])
+    return (*COMMON_FIELDS, *FORMAT_DETAIL_FIELDS[key])
+
+
+def build_design_brief_revision_prompt(
+    current: Mapping[str, Any],
+    approved_post: Mapping[str, Any],
+    *,
+    fields_to_change: Sequence[str],
+    revision_instructions: str,
+    client_metadata: Mapping[str, Any] | None = None,
+    brand_context: str = '',
+) -> tuple[str, list[dict[str, Any]]]:
+    '''Build a one-post brief revision request with immutable-field rules.'''
+    before = normalize_design_brief(current)
+    if not isinstance(approved_post, Mapping):
+        raise TypeError('approved_post must be an object.')
+    if approved_post.get('post_number') != before['post_number']:
+        raise ValueError('The design brief no longer matches the approved post.')
+    raw_content = approved_post.get('content')
+    if not isinstance(raw_content, Mapping):
+        raise TypeError('approved_post content must be an object.')
+    content = dict(raw_content)
+    content.pop('Content Status', None)
+    if str(content.get('Format') or '').casefold() != before['format'].casefold():
+        raise ValueError('The design brief no longer matches the approved post format.')
+    available = editable_design_brief_fields(before)
+    if isinstance(fields_to_change, (str, bytes, bytearray)):
+        raise TypeError('fields_to_change must be a list.')
+    requested = {str(field).strip() for field in fields_to_change}
+    unknown = requested.difference(available)
+    if unknown:
+        raise ValueError(
+            'Unsupported design brief field(s): ' + ', '.join(sorted(unknown)) + '.'
+        )
+    selected = [field for field in available if field in requested]
+    if not selected:
+        raise ValueError('Select at least one design brief field to regenerate.')
+    instructions = _text(
+        revision_instructions,
+        'revision_instructions',
+        max_chars=3000,
+    )
+    context = {
+        'approved_post': content,
+        'current_design_brief': before,
+        'client_metadata': dict(client_metadata or {}),
+        'brand_context': str(brand_context or '').strip(),
+    }
+    payload = json.dumps(context, ensure_ascii=False, separators=(',', ':'))
+    detail_fields = ', '.join(FORMAT_DETAIL_FIELDS[_format_key(before['format'])])
+    selected_text = ', '.join(selected)
+    prompt = f'''
+Revise one production-ready design brief using the immutable approved post.
+
+Fields allowed to change: {selected_text}
+Required revision: {instructions}
+
+Return exactly one JSON object containing a design_briefs list with one complete
+brief. Include post_number, format, every common field, and format_details.
+The format_details object must contain exactly: {detail_fields}.
+
+Rules:
+- Keep post_number {before['post_number']} and format {before['format']} unchanged.
+- Change only these fields: {selected_text}.
+- Copy every unselected field exactly from the current design brief.
+- Do not rewrite or contradict approved content.
+- Do not invent facts, claims, offers, prices, contact details, or logos.
+- Return JSON only, without Markdown or commentary.
+
+SOURCE DATA:
+{payload}
+'''.strip()
+    if len(prompt) > MAX_DESIGN_PROMPT_CHARS:
+        raise ValueError('The design brief revision request is too large.')
+    source_post = {
+        'post_number': before['post_number'],
+        'format': before['format'],
+        'content': content,
+    }
+    return prompt, [source_post]
+
+
+def merge_design_brief_fields(
+    current: Mapping[str, Any],
+    replacement: Mapping[str, Any],
+    *,
+    fields_to_change: Sequence[str],
+) -> dict[str, Any]:
+    '''Merge only selected brief fields and preserve every other instruction.'''
+    before = normalize_design_brief(current)
+    after = normalize_design_brief(
+        replacement,
+        expected_post_number=before['post_number'],
+        expected_format=before['format'],
+    )
+    available = editable_design_brief_fields(before)
+    if isinstance(fields_to_change, (str, bytes, bytearray)):
+        raise TypeError('fields_to_change must be a list.')
+    requested = {str(field).strip() for field in fields_to_change}
+    unknown = requested.difference(available)
+    if unknown:
+        raise ValueError(
+            'Unsupported design brief field(s): ' + ', '.join(sorted(unknown)) + '.'
+        )
+    selected = [field for field in available if field in requested]
+    if not selected:
+        raise ValueError('Select at least one design brief field to change.')
+    merged = dict(before)
+    merged['format_details'] = dict(before['format_details'])
+    for field in selected:
+        if field in COMMON_FIELDS:
+            merged[field] = after[field]
+        else:
+            merged['format_details'][field] = after['format_details'][field]
+    return normalize_design_brief(merged)
+
+
 def parse_design_brief_response(
     text: str,
     *,
@@ -303,11 +424,11 @@ def parse_design_brief_response(
         raise ValueError("Design brief count does not match the approved post count.")
 
     result = []
-    for index, (brief, post) in enumerate(zip(raw_briefs, source_posts), start=1):
+    for brief, post in zip(raw_briefs, source_posts):
         result.append(
             normalize_design_brief(
                 brief,
-                expected_post_number=index,
+                expected_post_number=post['post_number'],
                 expected_format=str(post["format"]),
             )
         )

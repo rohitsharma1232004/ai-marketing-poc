@@ -34,12 +34,13 @@ DESIGN_CHANGE_FIELDS = (
     "Other",
 )
 
-ALLOWED_CREATIVE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".pdf"})
+ALLOWED_CREATIVE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".pdf", ".mp4"})
 ALLOWED_CREATIVE_MIME_TYPES = frozenset(
     {
         "image/png",
         "image/jpeg",
         "application/pdf",
+        "video/mp4",
     }
 )
 MAX_CREATIVE_FILE_BYTES = 12 * 1024 * 1024
@@ -205,6 +206,8 @@ def _validate_file_signature(extension: str, file_bytes: bytes) -> None:
         valid = raw.startswith(b"\xff\xd8\xff")
     elif extension == ".pdf":
         valid = raw[:1024].lstrip().startswith(b"%PDF-")
+    elif extension == ".mp4":
+        valid = len(raw) >= 12 and raw[4:8] == b"ftyp"
     else:
         valid = False
     if not valid:
@@ -225,7 +228,7 @@ def validate_creative_upload(file_name: str, mime_type: str, file_bytes: bytes) 
         raise ValueError("Creative file name is required.")
     extension = Path(name).suffix.lower()
     if extension not in ALLOWED_CREATIVE_EXTENSIONS:
-        raise ValueError("Supported creative files are PNG, JPG/JPEG, and PDF.")
+        raise ValueError("Supported creative files are PNG, JPG/JPEG, PDF, and MP4.")
     clean_mime = str(mime_type or "").strip().lower()
     if clean_mime not in ALLOWED_CREATIVE_MIME_TYPES:
         raise ValueError("The creative file type is not supported.")
@@ -235,6 +238,8 @@ def validate_creative_upload(file_name: str, mime_type: str, file_bytes: bytes) 
         raise ValueError("JPEG file type does not match its MIME type.")
     if extension == ".pdf" and clean_mime != "application/pdf":
         raise ValueError("PDF file type does not match its MIME type.")
+    if extension == ".mp4" and clean_mime != "video/mp4":
+        raise ValueError("MP4 file type does not match its MIME type.")
     _validate_file_signature(extension, bytes(file_bytes))
 
     return {

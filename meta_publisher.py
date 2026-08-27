@@ -8,7 +8,7 @@ single-image Facebook Page and Instagram Professional feed publishing.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,7 +19,7 @@ import requests
 from publishing_analytics import normalize_insights_payload, summarize_performance
 
 DEFAULT_META_GRAPH_BASE_URL = "https://graph.facebook.com"
-DEFAULT_META_GRAPH_API_VERSION = "v25.0"
+DEFAULT_META_GRAPH_API_VERSION = "v26.0"
 META_API_VERSION_RE = re.compile(r"^v[0-9]+\.[0-9]+$")
 MAX_META_RESPONSE_BYTES = 2 * 1024 * 1024
 
@@ -62,6 +62,13 @@ def _clean_id(value: str, label: str) -> str:
     return clean
 
 
+def _clean_insights_object_id(value: str) -> str:
+    """Validate Meta insight IDs, including Facebook page_post composite IDs."""
+    clean = str(value or "").strip()
+    if not clean or len(clean) > 300 or not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", clean):
+        raise ValueError("object_id must be a numeric Meta object ID or page_post ID.")
+    return clean
+
 def _clean_token(value: str, request_id: str) -> str:
     token = str(value or "").strip()
     if not token:
@@ -76,7 +83,7 @@ def _clean_token(value: str, request_id: str) -> str:
 def _clean_version(value: str) -> str:
     version = str(value or DEFAULT_META_GRAPH_API_VERSION).strip()
     if not META_API_VERSION_RE.fullmatch(version):
-        raise ValueError("Meta Graph API version must look like v25.0.")
+        raise ValueError("Meta Graph API version must look like v26.0.")
     return version
 
 
@@ -154,7 +161,10 @@ def _raise_for_status(
         return data
 
     provider_code = _error_code_from_body(data)
+    raw_error = data.get("error") if isinstance(data.get("error"), Mapping) else {}
+    provider_message = str(raw_error.get("message") or data.get("message") or "").strip()[:300]
     suffix = f" ({provider_code})" if provider_code else ""
+    detail = f" Details: {provider_message}" if provider_message else ""
     if status in {401, 403}:
         raise MetaPublishError(
             f"Meta authorization failed while {action}{suffix}.",
@@ -179,7 +189,7 @@ def _raise_for_status(
             outcome_unknown=outcome_unknown_on_timeout_equivalent,
         )
     raise MetaPublishError(
-        f"Meta rejected the request while {action}{suffix}.",
+        f"Meta rejected the request while {action}{suffix}.{detail}",
         request_id=request_id,
         code="META_REQUEST_REJECTED",
     )
@@ -359,6 +369,7 @@ def fetch_post_insights(
     object_id: str,
     page_access_token: str,
     metric_names: Sequence[str] | None = None,
+    platform: str = "facebook",
     since: str | None = None,
     until: str | None = None,
     request_id: str | None = None,
@@ -369,23 +380,21 @@ def fetch_post_insights(
     """Fetch and normalize a single Meta post's insight summary."""
 
     correlation_id = request_id or str(uuid4())
-    clean_object_id = _clean_id(object_id, "object_id")
+    clean_object_id = _clean_insights_object_id(object_id)
     token = _clean_token(page_access_token, correlation_id)
     version = _clean_version(api_version)
     base = _clean_base_url(base_url)
-    metrics = tuple(str(item).strip() for item in (metric_names or (
-        "post_impressions_unique",
-        "post_engaged_users",
-        "post_clicks_unique",
-        "post_reactions_by_type_total",
-        "post_comments_by_type_total",
-        "post_shares",
-        "post_saves",
-    ))) if item else ()
+    default_metrics = (
+        ("views", "reach", "likes", "comments", "shares", "saved")
+        if str(platform or "facebook").strip().casefold() == "instagram"
+        else ("post_media_view", "post_clicks", "post_reactions_by_type_total")
+    )
+    requested_metrics = metric_names or default_metrics
+    metrics = tuple(str(value).strip() for value in requested_metrics if str(value).strip())
     if not metrics:
         raise MetaInsightsError("At least one Meta insight metric is required.",)
 
-    params = {"access_token": token, "metric": ",".join(metrics)}
+    params = {"metric": ",".join(metrics)}
     if since:
         params["since"] = str(since)
     if until:
@@ -397,6 +406,7 @@ def fetch_post_insights(
             url,
             params=params,
             headers={
+                "Authorization": f"Bearer {token}",
                 "User-Agent": "AI-Marketing-POC/1.0",
                 "X-Request-ID": correlation_id,
             },
@@ -407,6 +417,10 @@ def fetch_post_insights(
             f"Meta insight lookup failed for object {clean_object_id}.",
         ) from error
 
-    data = _raise_for_status(response, request_id=correlation_id, action="fetching Meta insights")
+    data = _raise_for_status(
+        response,
+        request_id=correlation_id,
+        action="fetching Meta insights",
+    )
     normalized = normalize_insights_payload(data)
     return summarize_performance(normalized)

@@ -16,6 +16,7 @@ Expected permissions for the combined publishing product include:
 
 - `pages_show_list`
 - `pages_read_engagement`
+- `read_insights` (Page post analytics)
 - `pages_manage_posts` (Facebook Page publishing)
 - `instagram_basic`
 - `instagram_content_publish` (Instagram publishing)
@@ -87,7 +88,7 @@ account, then resolve the job manually.
 ## Current direct endpoints
 
 The provider client is version-pinned but configurable with `META_GRAPH_API_VERSION`.
-The current code defaults to `v25.0`.
+The current code defaults to `v26.0`.
 
 Single Facebook Page image:
 
@@ -97,6 +98,12 @@ Single Instagram image:
 
 - `POST /{ig-user-id}/media` (create container)
 - `POST /{ig-user-id}/media_publish` (publish container)
+
+Current Facebook Page post analytics use the supported v26 insights metrics
+`post_media_view`, `post_clicks`, and `post_reactions_by_type_total`. They are
+lifetime snapshots. The app intentionally does not fall back to the post
+`likes` or `comments` fields because Meta can reject those fields with error
+`(#10)` even when `pages_read_engagement` is present on a valid Page token.
 
 ## Next implementation layers
 
