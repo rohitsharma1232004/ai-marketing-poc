@@ -2,7 +2,7 @@
 
 The active demo is now intentionally limited to:
 
-`Client details -> complete content package -> Senior approval -> Excel download`
+`Client details -> complete content package -> Marketing Draft -> Senior approval -> Excel download`
 
 The content package contains the calendar strategy plus publish-ready Caption content and Reel/Video scripts. Only one human gate is active: **Senior approval**. Client approval and WhatsApp delivery are archived under `legacy_approval_whatsapp/`. The active Streamlit app supports a secure Senior-only share-link mode so the same deployment can serve both the internal dashboard and the restricted review page.
 
@@ -37,7 +37,7 @@ Milestone 2A completed locally:
 
 - Added SQLite clients, campaigns, immutable calendar/content-package versions and workflow events.
 - Correlated every n8n request with persisted campaign and request UUIDs.
-- Added atomic transition from generation to `pending_senior_review`.
+- Added an immutable `marketing_draft` gate and explicit transition to `pending_senior_review`.
 - Preserved immutable version/hash-bound approval records while the active POC uses one terminal Senior approval before Excel export.
 - Added full Campaign ID lookup and visible recent history; clearing the current view never deletes records.
 - Kept uploaded document bytes/text and all credentials out of the database.
@@ -79,6 +79,8 @@ Completed in Phase 2 / local validation:
 - Added format-aware Design Brief generation for Image, Carousel, Reel, Video, and Story posts.
 - Design Brief generation unlocks only after final Senior approval of the latest hash-matched content version.
 - Design Briefs are stored separately from immutable approved content and shown in per-post expanders.
+- Design Briefs support immutable per-post versions, manual editing, and selected-field AI regeneration before creative work starts.
+- Brief revisions are locked after a creative exists, preventing stale brief-to-creative provenance.
 - Added derived `Design Status` without changing the approved content hash.
 
 Next additions within this milestone:
@@ -93,12 +95,13 @@ Status: **content-package review POC complete; production hardening planned**
 
 - Active Streamlit uses one terminal Senior approval and records names, emails, decisions, feedback, timestamps, version IDs, and content hashes.
 - Local final Excel creation is allowed only after the latest version has matching Senior approval.
-- Structured Senior change requests support Specific Post or Whole Calendar scope.
+- Structured Senior change requests support several Selected Posts or Whole Calendar scope.
 - Editable content fields now include `Content Idea`, `SEO Keyword Focus`, `CTA`, `Caption`, and `Reel Script`.
 - `Reel Script` is offered only when a Reel/Video is in scope, and the persistence layer independently enforces the same rule.
 - The marketing user can add optional instructions, while the Senior's original required-changes description remains preserved.
 - Field-level regeneration changes only selected fields; every other field, including app-controlled status, is preserved exactly.
-- Field-level regeneration creates a new immutable version and requires fresh Senior review.
+- Field-level regeneration creates a new immutable Marketing Draft version, which Marketing checks and explicitly resubmits for fresh Senior review.
+- Initial generation also enters Marketing Draft, preventing an unreviewed AI result from being shared accidentally.
 - Secure opaque Senior Review URLs are implemented in the active Streamlit app; raw capability tokens are never stored.
 - Add OTP/login/SSO before production so a forwarded bearer link is not sufficient identity proof.
 - Set `APP_PUBLIC_BASE_URL` to the deployed HTTPS URL and move durable state off ephemeral local disks before production use.

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -18,13 +19,13 @@ from campaign_store import CampaignStore, CampaignStoreError
 from content_package import (
     CONTENT_PACKAGE_HEADERS,
     CONTENT_STATUS_APPROVED,
+    CONTENT_STATUS_DRAFT,
     CONTENT_STATUS_NEEDS_CHANGES,
     CONTENT_STATUS_READY,
     GENERATION_HEADERS,
     apply_content_status,
     normalize_generated_content_row,
     require_supported_calendar_headers,
-    revision_fields_for_row,
     revision_fields_for_rows,
 )
 from design_brief import (
@@ -32,8 +33,11 @@ from design_brief import (
     DESIGN_STATUS_BRIEF_READY,
     DESIGN_STATUS_LOCKED,
     DESIGN_STATUS_NOT_GENERATED,
-    build_design_brief_prompt,
+    build_design_brief_revision_prompt,
     display_design_brief_sections,
+    editable_design_brief_fields,
+    merge_design_brief_fields,
+    normalize_design_brief,
     parse_design_brief_response,
 )
 from creative_workflow import (
@@ -50,12 +54,27 @@ from generation_providers import DEFAULT_GROQ_API_URL, GenerationProviderError
 from generation_router import generate_calendar_content
 from gemini_api import DEFAULT_GEMINI_INTERACTIONS_URL, DEFAULT_GEMINI_TEXT_MODEL
 from brand_design_brief import build_brand_aware_design_brief_prompt
-from brand_kit import normalize_brand_kit, validate_logo_upload
+from brand_kit import brand_kit_prompt_context, normalize_brand_kit, validate_logo_upload
 from creative_studio import (
     build_branded_design_prompt,
     build_design_revision_prompt,
     generated_image_extension,
     recommended_aspect_ratio,
+)
+from canva_connect import (
+    CanvaConnectClient,
+    CanvaConnectError,
+    CanvaOAuthConfig,
+    build_authorization_url,
+    build_autofill_data,
+    build_semantic_values,
+    default_field_mapping,
+    exchange_authorization_code,
+    export_format_for_design,
+    extract_autofill_design,
+    extract_export_urls,
+    generate_pkce_pair,
+    poll_canva_job,
 )
 from cloudflare_images import (
     DEFAULT_CLOUDFLARE_IMAGE_MODEL,
@@ -75,8 +94,10 @@ from publishing_store import (
     PublishingStore,
     PublishingStoreError,
 )
-from publishing_workflow import normalize_scheduled_for
+from publishing_workflow import normalize_scheduled_for, platform_is_allowed
 from meta_publisher import DEFAULT_META_GRAPH_API_VERSION
+from meta_publisher import fetch_post_insights, MetaInsightsError, MetaPublishError
+from publishing_analytics import recommend_next_action
 from publishing_media import prepare_image_for_approved_platforms
 from publishing_runtime import (
     configured_auto_worker_enabled,
@@ -86,6 +107,7 @@ from publishing_worker import run_due_jobs
 from supabase_media import SupabaseMediaError, upload_public_creative
 from revision_logic import (
     REVISION_FIELDS,
+    apply_marketing_draft_edits,
     build_field_revision_prompt,
     list_reviewable_posts,
     merge_revised_fields,
@@ -206,6 +228,7 @@ CALENDAR_SESSION_KEYS = (
     "generation_model",
 )
 CAMPAIGN_STATUS_LABELS = {
+    "marketing_draft": "Marketing Draft",
     "pending_senior_review": "Pending Senior Review",
     "pending_client_review": "Senior Approved — Excel Ready",
     "revision_required": "Senior Requested Changes",
@@ -499,7 +522,8 @@ provider_label = {
 if not REVIEW_MODE_TOKEN and not DESIGN_REVIEW_MODE_TOKEN:
     st.title("AI Marketing Content POC")
     st.caption(
-        f"Client details → {provider_label} → Content Package → Senior Approval → Design Briefs → Creative Review / Excel"
+        f"Client details → {provider_label} → Marketing Draft → Senior Approval → "
+        "Versioned Design Briefs → Creative Review / Excel"
     )
     st.info(
         "Single-approval POC: the generated content package must be approved by a Senior "
@@ -800,7 +824,7 @@ def load_campaign_into_session(store, campaign_id):
     st.session_state["generation_model"] = generation_metadata.get(
         "model", "unknown"
     )
-    st.session_state["status"] = "calendar_ready"
+    st.session_state["status"] = campaign.get("status", "calendar_ready")
     st.session_state.pop("excel_file", None)
     return campaign, calendar
 
@@ -1206,40 +1230,62 @@ def render_senior_review_portal(store, raw_token):
     decision_choice = st.radio(
         "Senior Decision",
         ("Approve Calendar", "Request Changes"),
+        index=None,
         horizontal=True,
         key=f"senior_decision_{link['id']}",
     )
 
+    if decision_choice is None:
+        st.info("Choose Approve Calendar or Request Changes to continue.")
+        return
+
     change_scope = None
-    selected_post = None
+    selected_posts = []
     selected_fields = []
     required_changes = ""
     if decision_choice == "Request Changes":
         st.markdown("### Required Changes")
         scope_label = st.radio(
             "Change Scope",
-            ("Specific Post", "Whole Calendar"),
+            ("Selected Posts", "Whole Calendar"),
+            index=None,
             horizontal=True,
             key=f"change_scope_{link['id']}",
         )
-        change_scope = "specific_post" if scope_label == "Specific Post" else "whole_calendar"
-        if change_scope == "specific_post":
-            selected_label = st.selectbox(
-                "Post that needs changes",
-                [item["label"] for item in reviewable_posts],
+        if scope_label == "Selected Posts":
+            post_by_number = {
+                int(item["post_number"]): item for item in reviewable_posts
+            }
+            selected_post_numbers = st.multiselect(
+                "Post(s) that need changes",
+                list(post_by_number),
+                default=[],
+                format_func=lambda post_number: post_by_number[post_number]["label"],
                 key=f"senior_change_post_{link['id']}",
+                help="Select one post or several posts that need the same field-level revision.",
             )
-            selected_post = next(
-                item for item in reviewable_posts if item["label"] == selected_label
+            selected_posts = [
+                post_by_number[post_number] for post_number in selected_post_numbers
+            ]
+            change_scope = (
+                "specific_post" if len(selected_posts) == 1 else "specific_posts"
             )
-            available_revision_fields = revision_fields_for_row(
-                calendar["headers"], selected_post["row"]
+            available_revision_fields = (
+                revision_fields_for_rows(
+                    calendar["headers"],
+                    [item["row"] for item in selected_posts],
+                )
+                if selected_posts
+                else ()
             )
-        else:
+        elif scope_label == "Whole Calendar":
+            change_scope = "whole_calendar"
             available_revision_fields = revision_fields_for_rows(
                 calendar["headers"],
                 [item["row"] for item in reviewable_posts],
             )
+        else:
+            available_revision_fields = ()
         selected_fields = st.multiselect(
             "Which field(s) need changes?",
             list(available_revision_fields),
@@ -1288,18 +1334,44 @@ def render_senior_review_portal(store, raw_token):
     clean_feedback = required_changes.strip() if decision == "rejected" else ""
     change_request = None
     if decision == "rejected":
+        if change_scope is None:
+            st.error("Choose Selected Posts or Whole Calendar.")
+            return
+        if change_scope in {"specific_post", "specific_posts"} and not selected_posts:
+            st.error("Select at least one post that needs changes.")
+            return
         if not selected_fields:
             st.error("Select at least one field that needs changes.")
             return
         if not clean_feedback:
             st.error("Required Changes Description is mandatory.")
             return
-        change_request = {
-            "scope": change_scope,
-            "fields": selected_fields,
-            "post_number": (selected_post["post_number"] if selected_post else None),
-            "row_index": (selected_post["row_index"] if selected_post else None),
-        }
+        if change_scope == "specific_post":
+            change_request = {
+                "scope": "specific_post",
+                "fields": selected_fields,
+                "post_number": selected_posts[0]["post_number"],
+                "row_index": selected_posts[0]["row_index"],
+            }
+        elif change_scope == "specific_posts":
+            change_request = {
+                "scope": "specific_posts",
+                "fields": selected_fields,
+                "posts": [
+                    {
+                        "post_number": item["post_number"],
+                        "row_index": item["row_index"],
+                    }
+                    for item in selected_posts
+                ],
+            }
+        else:
+            change_request = {
+                "scope": "whole_calendar",
+                "fields": selected_fields,
+                "post_number": None,
+                "row_index": None,
+            }
 
     try:
         result = store.decide_senior_review_link(
@@ -1321,17 +1393,169 @@ def render_senior_review_portal(store, raw_token):
         st.success("Content package approved successfully. The campaign owner can now download Excel.")
     else:
         saved_change = result.get("change_request") or {}
-        scope_text = (
-            f"Post {saved_change.get('post_number')}"
-            if saved_change.get("scope") == "specific_post"
-            else "Whole Calendar"
-        )
+        if saved_change.get("scope") == "specific_post":
+            scope_text = f"Post {saved_change.get('post_number')}"
+        elif saved_change.get("scope") == "specific_posts":
+            scope_text = "Posts " + ", ".join(
+                str(value) for value in saved_change.get("post_numbers") or []
+            )
+        else:
+            scope_text = "Whole Calendar"
         fields_text = ", ".join(saved_change.get("fields") or [])
         st.success(
             f"Change request saved for {scope_text} ({fields_text}). "
             "The campaign owner can now revise only those fields."
         )
     st.info("This review link is now consumed and cannot be used for another decision.")
+
+
+def render_marketing_draft_editor(store, campaign, calendar):
+    """Edit only marketing copy fields and persist a new immutable calendar version."""
+
+    st.markdown("### Marketing Team Draft Review")
+    st.caption(
+        "Review AI copy before it reaches the Senior. Date, platform, pillar, format, "
+        "post order, and workflow status are locked. Saving creates a new calendar version."
+    )
+    try:
+        headers = list(require_supported_calendar_headers(calendar["headers"]))
+        posts = list_reviewable_posts(
+            calendar["rows"],
+            week_heading_prefix=WEEK_HEADING_PREFIX,
+            expected_columns=len(headers),
+        )
+    except (TypeError, ValueError) as error:
+        st.warning(f"Marketing draft editing is unavailable: {error}")
+        return
+
+    editable_fields = [field for field in REVISION_FIELDS if field in headers]
+    immutable_columns = ["Post", "Date", "Platform", "Pillar", "Format"]
+    editor_rows = []
+    original_by_post = {}
+    for post in posts:
+        row = post["row"]
+        post_number = int(post["post_number"])
+        values = {field: row[headers.index(field)] for field in editable_fields}
+        original_by_post[post_number] = values
+        editor_rows.append(
+            {
+                "Post": post_number,
+                "Date": row[headers.index("Date")],
+                "Platform": row[headers.index("Platform")],
+                "Pillar": row[headers.index("Pillar")],
+                "Format": row[headers.index("Format")],
+                **values,
+            }
+        )
+
+    column_config = {
+        "Post": st.column_config.NumberColumn("Post", width="small"),
+        "Date": st.column_config.TextColumn("Date", width="medium"),
+        "Platform": st.column_config.TextColumn("Platform", width="medium"),
+        "Pillar": st.column_config.TextColumn("Pillar", width="medium"),
+        "Format": st.column_config.TextColumn("Format", width="small"),
+    }
+    for field in editable_fields:
+        column_config[field] = st.column_config.TextColumn(
+            field,
+            width="large" if field in {"Content Idea", "Caption", "Reel Script"} else "medium",
+        )
+
+    with st.form(f"marketing_draft_form_{calendar['id']}"):
+        edited_rows = st.data_editor(
+            editor_rows,
+            column_config=column_config,
+            column_order=[*immutable_columns, *editable_fields],
+            disabled=immutable_columns,
+            hide_index=True,
+            num_rows="fixed",
+            use_container_width=True,
+            height=min(700, 80 + (len(editor_rows) * 36)),
+            key=f"marketing_draft_editor_{calendar['id']}",
+        )
+        change_note = st.text_area(
+            "Marketing Change Note (optional)",
+            max_chars=2000,
+            placeholder="Example: Corrected local terminology and tightened captions before Senior review.",
+            key=f"marketing_draft_note_{calendar['id']}",
+        )
+        save_draft = st.form_submit_button(
+            "Save as New Marketing Draft Version", use_container_width=True
+        )
+
+    if not save_draft:
+        return
+
+    try:
+        edited_values = (
+            edited_rows.to_dict("records")
+            if hasattr(edited_rows, "to_dict")
+            else list(edited_rows)
+        )
+        if len(edited_values) != len(editor_rows):
+            raise ValueError("Marketing draft post count changed unexpectedly.")
+        draft_edits = {}
+        seen_posts = set()
+        for edited in edited_values:
+            if not hasattr(edited, "get"):
+                raise TypeError("Marketing draft rows must remain structured records.")
+            post_number = int(edited.get("Post"))
+            if post_number not in original_by_post or post_number in seen_posts:
+                raise ValueError("Marketing draft post identity changed unexpectedly.")
+            seen_posts.add(post_number)
+            changed_fields = {
+                field: edited.get(field, "")
+                for field in editable_fields
+                if str(edited.get(field, ""))
+                != str(original_by_post[post_number][field])
+            }
+            if changed_fields:
+                draft_edits[post_number] = changed_fields
+        revised_rows = apply_marketing_draft_edits(
+            calendar["rows"],
+            headers=headers,
+            draft_edits=draft_edits,
+            week_heading_prefix=WEEK_HEADING_PREFIX,
+        )
+        validate_calendar_for_export(
+            headers,
+            revised_rows,
+            (campaign.get("intake") or {}).get("schedule", []),
+        )
+        revision_metadata = dict(calendar.get("generation_metadata") or {})
+        revision_metadata.update(
+            {
+                "revision_type": "marketing_manual_edit",
+                "source_calendar_version_id": calendar["id"],
+                "source_content_hash": calendar["content_hash"],
+                "marketing_change_note": change_note.strip(),
+                "source_post_numbers": sorted(draft_edits),
+                "change_fields": [
+                    field
+                    for field in REVISION_FIELDS
+                    if any(field in values for values in draft_edits.values())
+                ],
+            }
+        )
+        new_version = store.save_marketing_draft_version(
+            campaign["id"],
+            headers,
+            revised_rows,
+            expected_calendar_version_id=calendar["id"],
+            client_metadata=calendar.get("client_metadata"),
+            generation_metadata=revision_metadata,
+        )
+    except PERSISTENCE_EXCEPTIONS as error:
+        st.error(f"Marketing draft could not be saved: {error}")
+        return
+
+    st.session_state.pop(f"senior_review_url_{calendar['id']}", None)
+    load_campaign_into_session(store, campaign["id"])
+    st.session_state["status"] = "marketing_draft"
+    st.success(
+        f"Marketing Draft V{new_version['version']} saved. Review it, then submit it to the Senior."
+    )
+    st.rerun()
 
 
 
@@ -1365,6 +1589,8 @@ def render_creative_file(asset, *, key_prefix):
         return False
     if str(asset["mime_type"]).startswith("image/"):
         st.image(raw, caption=f"{asset['file_name']} — v{asset['asset_version']}")
+    elif asset["mime_type"] == "video/mp4":
+        st.video(raw)
     elif asset["mime_type"] == "application/pdf":
         st.download_button(
             "Open / Download Creative PDF",
@@ -1867,6 +2093,100 @@ def render_meta_publishing_panel(
         ]
         st.dataframe(display_jobs, use_container_width=True, hide_index=True)
 
+        st.markdown("#### Post Traffic & Performance")
+        st.caption(
+            "Meta v26 returns the current lifetime snapshot for Facebook Page posts. "
+            "Stored values remain visible when the provider is temporarily unavailable."
+        )
+        published_jobs = [
+            item
+            for item in jobs
+            if item.get("status") == "published" and item.get("platform_post_id")
+        ]
+        if not published_jobs:
+            st.info("Performance metrics will appear after a post is successfully published.")
+        else:
+            # The existing schema stores one current snapshot in a compatible slot.
+            # Do not present 24h/7d/30d choices because Meta's Page post metrics are
+            # lifetime values and those labels would imply unsupported time slicing.
+            snapshot_slot = "30d"
+            for published_job in published_jobs:
+                platform_name = str(published_job.get("platform", "")).strip().casefold()
+                with st.expander(
+                    "Post "
+                    + str(published_job.get("post_number"))
+                    + " - "
+                    + platform_name.title(),
+                    expanded=False,
+                ):
+                    metric_rows = store.get_job_metrics(published_job["id"])
+                    metric_values = metric_rows[0] if metric_rows else {}
+                    if st.button("Refresh Meta performance", key="refresh_metrics_" + str(published_job["id"]), use_container_width=True):
+                        token = get_app_setting(active_connection.get("credential_ref", ""))
+                        if not token:
+                            st.error("The configured Meta credential is not available in runtime secrets.")
+                        else:
+                            try:
+                                fresh = fetch_post_insights(
+                                    object_id=published_job["platform_post_id"],
+                                    page_access_token=token,
+                                    platform=platform_name or "facebook",
+                                    api_version=get_app_setting(
+                                        "META_GRAPH_API_VERSION",
+                                        DEFAULT_META_GRAPH_API_VERSION,
+                                    ),
+                                )
+                                metric_values = store.save_job_insights(
+                                    published_job["id"],
+                                    metric_window=snapshot_slot,
+                                    metrics=fresh,
+                                )
+                                st.success("Performance metrics refreshed.")
+                            except (
+                                MetaInsightsError,
+                                MetaPublishError,
+                                PublishingStoreError,
+                                sqlite3.Error,
+                                ValueError,
+                            ) as error:
+                                st.error("Performance refresh failed: " + str(error))
+                    if metric_values:
+                        cols = st.columns(6)
+                        cols[0].metric(
+                            "Views",
+                            "{:,.0f}".format(float(metric_values.get("impressions", 0))),
+                        )
+                        cols[1].metric(
+                            "Reach",
+                            "{:,.0f}".format(float(metric_values.get("reach", 0))),
+                        )
+                        cols[2].metric(
+                            "Reactions",
+                            "{:,.0f}".format(float(metric_values.get("reactions", 0))),
+                        )
+                        cols[3].metric(
+                            "Clicks",
+                            "{:,.0f}".format(float(metric_values.get("clicks", 0))),
+                        )
+                        cols[4].metric(
+                            "Engagement",
+                            "{:,.0f}".format(float(metric_values.get("engagement", 0))),
+                        )
+                        cols[5].metric(
+                            "Engagement rate",
+                            "{:.2f}%".format(
+                                float(metric_values.get("engagement_rate", 0))
+                            ),
+                        )
+                        if platform_name == "facebook":
+                            st.caption(
+                                "Facebook engagement currently includes the clicks and "
+                                "reactions available from Meta v26 Insights. Comments and "
+                                "shares are excluded because Meta can reject those post "
+                                "fields with permission error (#10)."
+                            )
+                        st.caption("Recommendation: " + recommend_next_action(metric_values))
+
         # Diagnostic: preview which queued jobs would be claimed by the worker now
         if st.button("Simulate claim (preview due jobs)", key=f"simulate_claim_{campaign['id']}"):
             try:
@@ -1920,10 +2240,19 @@ def render_meta_publishing_panel(
 
         st.markdown(f"**Post {post_number} — Image**")
         destination_options = []
-        if active_connection.get("facebook_page_id"):
+        approved_platform = ""
+        try:
+            approved_posts = content_post_by_number(calendar["headers"], calendar["rows"], post_number, week_heading_prefix=WEEK_HEADING_PREFIX)
+            approved_platform = str(approved_posts.get("content", {}).get("Platform", ""))
+        except (TypeError, ValueError):
+            approved_platform = ""
+        if active_connection.get("facebook_page_id") and platform_is_allowed(approved_platform, "facebook"):
             destination_options.append("Facebook")
-        if active_connection.get("instagram_user_id"):
+        if active_connection.get("instagram_user_id") and platform_is_allowed(approved_platform, "instagram"):
             destination_options.append("Instagram")
+        if not destination_options:
+            st.warning("No connected destination matches the approved Platform: " + (approved_platform or "<empty>") + ". Update the approved post platform or connect the matching account.")
+            continue
         selected_platforms = st.multiselect(
             "Destinations",
             destination_options,
@@ -2164,6 +2493,353 @@ def render_design_approval_dashboard(calendar, design_briefs, latest_assets):
             st.caption(f"Post {post_number} file check: {error}")
 
 
+def render_design_brief_revision_controls(
+    store, campaign, calendar, client, brief_record, latest_asset
+):
+    """Edit or regenerate a brief before creative production starts."""
+
+    brief = brief_record["brief"]
+    post_number = int(brief_record["post_number"])
+    brief_version = int(brief_record.get("brief_version") or 1)
+    revision_type = str(brief_record.get("revision_type") or "generated")
+    stale_candidate_removed = False
+    for state_key in list(st.session_state):
+        if not state_key.startswith("design_brief_candidate_"):
+            continue
+        state_value = st.session_state.get(state_key)
+        if (
+            isinstance(state_value, dict)
+            and state_value.get("calendar_version_id") == calendar["id"]
+            and state_value.get("post_number") == post_number
+            and (
+                state_value.get("parent_design_brief_id") != brief_record["id"]
+                or state_value.get("parent_brief_version") != brief_version
+            )
+        ):
+            st.session_state.pop(state_key, None)
+            stale_candidate_removed = True
+    if stale_candidate_removed:
+        st.warning(
+            "A stale AI Design Brief candidate was discarded because a newer brief version exists."
+        )
+    st.caption(
+        f"Design Brief Version {brief_version} | Source: "
+        f"{revision_type.replace('_', ' ').title()}"
+    )
+
+    if latest_asset is not None:
+        st.info(
+            "Design Brief editing is locked because creative production has started for "
+            "this post. Use the creative revision workflow to preserve design provenance."
+        )
+        return
+
+    try:
+        available_fields = list(editable_design_brief_fields(brief))
+        approved_post = content_post_by_number(
+            calendar["headers"],
+            calendar["rows"],
+            post_number,
+            week_heading_prefix=WEEK_HEADING_PREFIX,
+        )
+    except (TypeError, ValueError) as error:
+        st.warning(f"Design Brief editing is unavailable: {error}")
+        return
+
+    field_labels = {
+        "creative_objective": "Creative Objective",
+        "main_headline": "Main Headline",
+        "visual_concept": "Visual Concept",
+        "on_visual_text": "On-Visual Text",
+        "visual_style": "Visual Style",
+        "brand_placement": "Brand Placement",
+        "cta_placement": "CTA Placement",
+        "asset_guidance": "Asset Guidance",
+        "image_direction": "Image Direction",
+        "slide_plan": "Slide Plan",
+        "scene_plan": "Scene Plan",
+        "b_roll": "B-roll",
+        "transitions": "Transitions",
+        "thumbnail_idea": "Thumbnail Idea",
+        "frame_plan": "Frame Plan",
+        "interaction_element": "Interaction Element",
+    }
+    detail_values = dict(brief.get("format_details") or {})
+    manual_tab, ai_tab = st.tabs(("Edit Manually", "Regenerate with AI"))
+
+    with manual_tab:
+        with st.form(f"manual_design_brief_{brief_record['id']}"):
+            manual_values = {}
+            for field in available_fields:
+                current_value = brief.get(field, detail_values.get(field, ""))
+                if isinstance(current_value, list):
+                    current_value = "\n".join(str(item) for item in current_value)
+                    help_text = "Enter one production instruction per line."
+                    height = 150
+                else:
+                    help_text = None
+                    height = 100
+                manual_values[field] = st.text_area(
+                    field_labels.get(field, field.replace("_", " ").title()),
+                    value=str(current_value),
+                    height=height,
+                    max_chars=5000 if field in {"slide_plan", "scene_plan", "frame_plan"} else 1600,
+                    help=help_text,
+                    key=f"manual_brief_{brief_record['id']}_{field}",
+                )
+            manual_note = st.text_area(
+                "Version Note (optional)",
+                max_chars=2000,
+                placeholder="Example: Simplified the headline and clarified the slide sequence.",
+                key=f"manual_brief_note_{brief_record['id']}",
+            )
+            save_manual = st.form_submit_button(
+                f"Save as Design Brief V{brief_version + 1}",
+                use_container_width=True,
+            )
+
+        if save_manual:
+            try:
+                replacement = {
+                    "post_number": post_number,
+                    "format": brief["format"],
+                    "format_details": {},
+                }
+                for field in available_fields:
+                    original_value = brief.get(field, detail_values.get(field, ""))
+                    raw_value = manual_values[field]
+                    value = (
+                        [line.strip() for line in raw_value.splitlines() if line.strip()]
+                        if isinstance(original_value, list)
+                        else raw_value
+                    )
+                    if field in detail_values:
+                        replacement["format_details"][field] = value
+                    else:
+                        replacement[field] = value
+                normalized = normalize_design_brief(
+                    replacement,
+                    expected_post_number=post_number,
+                    expected_format=brief_record["format"],
+                )
+                store.revise_design_brief(
+                    campaign["id"],
+                    calendar["id"],
+                    calendar["content_hash"],
+                    post_number,
+                    normalized,
+                    expected_brief_id=brief_record["id"],
+                    expected_brief_version=brief_version,
+                    revision_type="manual_edit",
+                    revision_note=manual_note,
+                    generation_metadata={
+                        "source": "marketing_team_manual_edit",
+                        "parent_design_brief_id": brief_record["id"],
+                    },
+                )
+            except PERSISTENCE_EXCEPTIONS as error:
+                st.error(f"Design Brief revision could not be saved: {error}")
+            else:
+                st.success("A new immutable Design Brief version was saved.")
+                st.rerun()
+
+    with ai_tab:
+        scope_choice = st.radio(
+            "Regeneration Scope",
+            ("Selected Sections", "Entire Brief"),
+            horizontal=True,
+            key=f"brief_regen_scope_{brief_record['id']}",
+        )
+        if scope_choice == "Entire Brief":
+            fields_to_change = list(available_fields)
+            st.caption("Every Design Brief section will be regenerated; approved content remains locked.")
+        else:
+            fields_to_change = st.multiselect(
+                "Sections to regenerate",
+                available_fields,
+                default=[],
+                format_func=lambda field: field_labels.get(
+                    field, field.replace("_", " ").title()
+                ),
+                key=f"brief_regen_fields_{brief_record['id']}",
+            )
+        revision_instructions = st.text_area(
+            "Regeneration Instructions",
+            max_chars=2000,
+            placeholder="Example: Make the visual direction more premium and reduce text density.",
+            key=f"brief_regen_instructions_{brief_record['id']}",
+        )
+        candidate_key = f"design_brief_candidate_{brief_record['id']}"
+        if st.button(
+            "Generate Design Brief Revision",
+            use_container_width=True,
+            key=f"generate_brief_revision_{brief_record['id']}",
+        ):
+            brief_provider = get_app_setting(
+                "CALENDAR_GENERATION_PROVIDER",
+                DEFAULT_CALENDAR_GENERATION_PROVIDER,
+            ).strip().lower()
+            brief_groq_key = get_app_setting("GROQ_API_KEY")
+            brief_groq_url = get_app_setting("GROQ_API_URL", DEFAULT_GROQ_API_URL)
+            brief_model = get_app_setting("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+            if brief_provider == "gemini":
+                brief_model = get_app_setting(
+                    "GEMINI_TEXT_MODEL", DEFAULT_GEMINI_TEXT_MODEL
+                )
+
+            brief_config_error = None
+            if brief_provider not in {"groq", "gemini"}:
+                brief_config_error = (
+                    "CALENDAR_GENERATION_PROVIDER must be 'groq' or 'gemini'."
+                )
+            elif brief_provider == "groq" and not brief_groq_key:
+                brief_config_error = "GROQ_API_KEY is missing."
+            elif brief_provider == "gemini" and not get_app_setting("GEMINI_API_KEY"):
+                brief_config_error = "GEMINI_API_KEY is missing."
+
+            if brief_config_error:
+                st.error(f"Design Brief regeneration is not configured: {brief_config_error}")
+            else:
+                try:
+                    brand_kit = None
+                    if client is not None:
+                        brand_kit = (
+                            store.get_latest_brand_kit(client["id"]) or {}
+                        ).get("kit")
+                    prompt, source_posts = build_design_brief_revision_prompt(
+                        brief,
+                        approved_post,
+                        fields_to_change=fields_to_change,
+                        revision_instructions=revision_instructions,
+                        client_metadata={
+                            **dict(calendar.get("client_metadata") or {}),
+                            "client_name": client.get("name") if client else "",
+                        },
+                        brand_context=brand_kit_prompt_context(brand_kit),
+                    )
+                    request_id = str(uuid4())
+                    provider_label = {"groq": "Groq", "gemini": "Gemini"}[
+                        brief_provider
+                    ]
+                    with st.spinner(
+                        f"Regenerating Design Brief sections through {provider_label} ({brief_model})..."
+                    ):
+                        result = generate_calendar_content(
+                            provider=brief_provider,
+                            system_prompt=DESIGN_BRIEF_SYSTEM_PROMPT,
+                            user_prompt=prompt,
+                            model=brief_model,
+                            expected_posts=1,
+                            groq_api_key=brief_groq_key,
+                            groq_api_url=brief_groq_url,
+                            gemini_api_key=get_app_setting("GEMINI_API_KEY"),
+                            gemini_api_url=get_app_setting(
+                                "GEMINI_INTERACTIONS_URL",
+                                DEFAULT_GEMINI_INTERACTIONS_URL,
+                            ),
+                            campaign_id=campaign["id"],
+                            request_id=request_id,
+                        )
+                    parsed = parse_design_brief_response(
+                        result.content, source_posts=source_posts
+                    )[0]
+                    candidate = merge_design_brief_fields(
+                        brief,
+                        parsed,
+                        fields_to_change=fields_to_change,
+                    )
+                    st.session_state[candidate_key] = {
+                        "brief": candidate,
+                        "calendar_version_id": calendar["id"],
+                        "post_number": post_number,
+                        "parent_design_brief_id": brief_record["id"],
+                        "parent_brief_version": brief_version,
+                        "fields": list(fields_to_change),
+                        "instructions": revision_instructions.strip(),
+                        "request_id": result.request_id,
+                        "provider": result.provider,
+                        "model": result.model,
+                        "finish_reason": result.finish_reason,
+                        "usage": dict(result.usage or {}),
+                    }
+                except GenerationProviderError as error:
+                    st.error(
+                        f"Design Brief regeneration failed: {error} Request ID: {error.request_id}"
+                    )
+                except PERSISTENCE_EXCEPTIONS as error:
+                    st.error(f"Design Brief regeneration failed: {error}")
+
+        candidate = st.session_state.get(candidate_key)
+        if candidate and (
+            candidate.get("parent_design_brief_id") != brief_record["id"]
+            or candidate.get("parent_brief_version") != brief_version
+        ):
+            st.session_state.pop(candidate_key, None)
+            st.warning(
+                "The generated candidate was discarded because the current Design Brief changed."
+            )
+            candidate = None
+        if candidate:
+            st.markdown("#### Generated Revision Preview")
+            st.caption(
+                "Review this candidate before saving. It has not changed the current Design Brief."
+            )
+            for section_label, section_value in display_design_brief_sections(
+                candidate["brief"]
+            ):
+                st.markdown(f"**{section_label}**")
+                if isinstance(section_value, list):
+                    for item_index, item in enumerate(section_value, start=1):
+                        st.write(f"{item_index}. {item}")
+                else:
+                    st.write(section_value)
+            st.caption(
+                f"Provider: {candidate['provider']} ({candidate['model']}) | "
+                f"Request ID: {candidate['request_id']}"
+            )
+            if st.button(
+                f"Save Candidate as Design Brief V{brief_version + 1}",
+                use_container_width=True,
+                key=f"save_brief_candidate_{brief_record['id']}",
+            ):
+                try:
+                    store.revise_design_brief(
+                        campaign["id"],
+                        calendar["id"],
+                        calendar["content_hash"],
+                        post_number,
+                        candidate["brief"],
+                        expected_brief_id=brief_record["id"],
+                        expected_brief_version=brief_version,
+                        revision_type="regenerated",
+                        revision_note=candidate["instructions"],
+                        generation_metadata={
+                            "request_id": candidate["request_id"],
+                            "provider": candidate["provider"],
+                            "model": candidate["model"],
+                            "finish_reason": candidate["finish_reason"],
+                            "usage": candidate["usage"],
+                            "change_fields": candidate["fields"],
+                            "parent_design_brief_id": brief_record["id"],
+                        },
+                    )
+                except PERSISTENCE_EXCEPTIONS as error:
+                    st.error(f"Design Brief revision could not be saved: {error}")
+                else:
+                    st.session_state.pop(candidate_key, None)
+                    st.success("The AI candidate was saved as a new immutable Design Brief version.")
+                    st.rerun()
+
+
+def _canva_config():
+    client_id = str(get_app_setting('CANVA_CLIENT_ID', '')).strip()
+    redirect_uri = str(get_app_setting('CANVA_REDIRECT_URI', '')).strip()
+    if not client_id or not redirect_uri:
+        return None
+    scopes = tuple(filter(None, str(get_app_setting('CANVA_SCOPES', '')).split()))
+    return CanvaOAuthConfig(client_id=client_id, client_secret=str(get_app_setting('CANVA_CLIENT_SECRET', '')).strip(), redirect_uri=redirect_uri, scopes=scopes or CanvaOAuthConfig.__dataclass_fields__['scopes'].default)
+
+
 def render_creative_asset_controls(store, campaign, calendar, client, brief_record):
     """Show provider-neutral prompt, upload/versioning, AI generation, and review controls."""
     post_number = int(brief_record["post_number"])
@@ -2202,6 +2878,54 @@ def render_creative_asset_controls(store, campaign, calendar, client, brief_reco
     )
     st.markdown("**AI Design Prompt**")
     st.code(prompt, language=None)
+    with st.expander('Canva Brand Template (optional)', expanded=False):
+        access_token = str(get_app_setting('CANVA_ACCESS_TOKEN', '')).strip()
+        template_id = str(get_app_setting('CANVA_BRAND_TEMPLATE_ID', '')).strip()
+        if not access_token or not template_id:
+            st.info('Configure CANVA_ACCESS_TOKEN and CANVA_BRAND_TEMPLATE_ID for optional Canva Autofill. Other providers remain available.')
+        else:
+            st.caption('Canva drafts are previewed before any export; Senior Design Review remains required.')
+            canva_key = 'canva_' + str(calendar['id']) + '_' + str(post_number)
+            canva = CanvaConnectClient(access_token)
+            try:
+                if st.button('Inspect Canva template fields', key='inspect_' + canva_key):
+                    st.session_state[canva_key + '_dataset'] = canva.get_brand_template_dataset(template_id)
+                dataset = st.session_state.get(canva_key + '_dataset')
+                if dataset and st.button('Generate Canva design draft', key='generate_' + canva_key, use_container_width=True):
+                    values = build_semantic_values(approved_post, brief_record['brief'], brand_kit=brand_kit)
+                    data = build_autofill_data(dataset, values, default_field_mapping(dataset))
+                    created = canva.create_autofill_job(brand_template_id=template_id, data=data, title='Campaign ' + str(campaign['id']) + ' Post ' + str(post_number))
+                    job = created.get('job') if isinstance(created.get('job'), dict) else created
+                    result = poll_canva_job(canva.get_autofill_job, str(job.get('id') or ''))
+                    st.session_state[canva_key + '_draft'] = extract_autofill_design(result)
+                draft = st.session_state.get(canva_key + '_draft')
+                if draft:
+                    st.success('Canva draft ready for review.')
+                    if draft.get('url'):
+                        st.link_button('Open draft in Canva', draft['url'], use_container_width=True)
+                    if st.button('Export Canva draft', key='export_' + canva_key, use_container_width=True):
+                        file_type, mime_type, extension = export_format_for_design(brief_record.get('format', ''))
+                        created = canva.create_export_job(design_id=str(draft['id']), file_type=file_type)
+                        job = created.get('job') if isinstance(created.get('job'), dict) else created
+                        result = poll_canva_job(canva.get_export_job, str(job.get('id') or ''))
+                        raw = canva.download_export(extract_export_urls(result)[0])
+                        st.session_state[canva_key + '_export'] = {'bytes': raw, 'mime_type': mime_type, 'extension': extension}
+                    exported = st.session_state.get(canva_key + '_export')
+                    if exported:
+                        st.download_button('Download Canva export preview', exported['bytes'], file_name='canva_preview' + exported['extension'], mime=exported['mime_type'], key='download_' + canva_key)
+                        if st.button('Save Canva export as Creative Version', key='save_' + canva_key, use_container_width=True):
+                            output_root = Path(get_app_setting('CREATIVE_OUTPUT_DIR', str(DEFAULT_CREATIVE_OUTPUT_DIR)))
+                            post_dir = output_root / campaign['id'] / ('post_%02d' % post_number)
+                            post_dir.mkdir(parents=True, exist_ok=True)
+                            path = post_dir / (uuid4().hex + exported['extension'])
+                            path.write_bytes(exported['bytes'])
+                            store.save_creative_asset(campaign['id'], calendar['id'], calendar['content_hash'], post_number, file_name=path.name, mime_type=exported['mime_type'], storage_path=str(path), file_sha256=hashlib.sha256(exported['bytes']).hexdigest(), file_size=len(exported['bytes']), source_type='ai_generated', design_prompt='Canva Brand Template Autofill', source_provider='canva', source_model='autofill', source_request_id='', source_metadata={'template_id': template_id, 'design_id': draft.get('id'), 'design_url': draft.get('url'), 'field_mapping': default_field_mapping(dataset)})
+                            st.session_state.pop(canva_key + '_draft', None)
+                            st.session_state.pop(canva_key + '_export', None)
+                            st.success('Canva export saved as an immutable Creative Version. Send it for Senior Design Review.')
+                            st.rerun()
+            except (CanvaConnectError, TypeError, ValueError) as error:
+                st.error('Canva operation could not complete: ' + str(error))
 
     try:
         assets = store.list_latest_creative_assets(campaign["id"], calendar["id"])
@@ -2703,9 +3427,9 @@ def render_creative_asset_controls(store, campaign, calendar, client, brief_reco
         upload_label = "Upload Creative"
     uploaded = st.file_uploader(
         upload_label,
-        type=["png", "jpg", "jpeg", "pdf"],
+        type=["png", "jpg", "jpeg", "pdf", "mp4"],
         key=f"creative_upload_{calendar['id']}_{post_number}_{latest_asset['asset_version'] if latest_asset else 0}",
-        help="PNG, JPG/JPEG, or PDF up to 12 MB. The design can come from Canva, Figma, Photoshop, another AI tool, or a manual designer.",
+        help="PNG, JPG/JPEG, PDF, or MP4 up to 12 MB. The design can come from Canva, Figma, Photoshop, another AI tool, or a manual designer.",
     )
     if uploaded is not None and st.button(
         "Save Creative Version",
@@ -3235,7 +3959,7 @@ Rules:
                         rendered_calendar = render_calendar_markdown(
                             calendar_headers,
                             calendar_rows,
-                            content_status=CONTENT_STATUS_READY,
+                            content_status=CONTENT_STATUS_DRAFT,
                         )
                     except ValueError as validation_error:
                         persist_generation_outcome(
@@ -3275,6 +3999,7 @@ Rules:
                                     "finish_reason": generation_result.finish_reason,
                                     "usage": dict(generation_result.usage or {}),
                                 },
+                                marketing_draft=True,
                             )
                         except PERSISTENCE_EXCEPTIONS:
                             persist_generation_outcome(
@@ -3307,10 +4032,11 @@ Rules:
                                 generation_result.model
                             )
                             st.session_state["client_data"] = client_data
-                            st.session_state["status"] = "pending_senior_review"
+                            st.session_state["status"] = "marketing_draft"
                             st.session_state.pop("excel_file", None)
                             st.success(
-                                "Content package generated and saved. It is now pending Senior approval."
+                                "Content package generated and saved as a Marketing Draft. "
+                                "Review and edit it before submitting it to the Senior."
                             )
 
 if campaign_store is not None:
@@ -3410,6 +4136,7 @@ if "result" in st.session_state:
         status_override = None
         if campaign_record is not None:
             status_override = {
+                "marketing_draft": CONTENT_STATUS_DRAFT,
                 "pending_senior_review": CONTENT_STATUS_READY,
                 "pending_review": CONTENT_STATUS_READY,
                 "revision_required": CONTENT_STATUS_NEEDS_CHANGES,
@@ -3467,6 +4194,43 @@ if "result" in st.session_state:
                 elif approval.get("decision") == "rejected":
                     senior_rejection = approval
 
+    campaign_status = (campaign_record or {}).get("status")
+    if (
+        campaign_status == "marketing_draft"
+        and campaign_store is not None
+        and campaign_id
+        and latest_calendar is not None
+    ):
+        st.info(
+            "Status: Marketing Draft — Excel and Senior review links remain locked until "
+            "the marketing team submits this exact version."
+        )
+        render_marketing_draft_editor(
+            campaign_store, campaign_record, latest_calendar
+        )
+        submit_confirmed = st.checkbox(
+            "I have reviewed this Marketing Draft and it is ready for Senior review.",
+            key=f"submit_marketing_draft_confirm_{latest_calendar['id']}",
+        )
+        if st.button(
+            "Submit Marketing Draft to Senior Review",
+            use_container_width=True,
+            disabled=not submit_confirmed,
+            key=f"submit_marketing_draft_{latest_calendar['id']}",
+        ):
+            try:
+                campaign_store.submit_marketing_draft_for_review(
+                    campaign_id, latest_calendar["id"]
+                )
+            except PERSISTENCE_EXCEPTIONS as submit_error:
+                st.error(f"Marketing Draft could not be submitted: {submit_error}")
+            else:
+                st.session_state["status"] = "pending_senior_review"
+                st.success(
+                    "Marketing Draft submitted. Create the version-bound Senior Review link next."
+                )
+                st.rerun()
+
     if senior_approval is not None:
         st.success(
             f"Status: Senior Approved by {senior_approval.get('approver_name', 'Senior Reviewer')}. "
@@ -3515,7 +4279,8 @@ if "result" in st.session_state:
             for record in design_briefs:
                 brief = record["brief"]
                 with st.expander(
-                    f"Post {record['post_number']} — {record['format']} — View Design Brief"
+                    f"Post {record['post_number']} — {record['format']} — "
+                    f"Design Brief V{record.get('brief_version', 1)}"
                 ):
                     for section_label, section_value in display_design_brief_sections(
                         brief
@@ -3526,7 +4291,23 @@ if "result" in st.session_state:
                                 st.write(f"{item_index}. {item}")
                         else:
                             st.write(section_value)
+                    latest_asset = next(
+                        (
+                            item
+                            for item in latest_creative_assets
+                            if int(item["post_number"]) == int(record["post_number"])
+                        ),
+                        None,
+                    )
                     if campaign_store is not None and campaign_record is not None:
+                        render_design_brief_revision_controls(
+                            campaign_store,
+                            campaign_record,
+                            latest_calendar,
+                            client_record,
+                            record,
+                            latest_asset,
+                        )
                         render_creative_asset_controls(
                             campaign_store,
                             campaign_record,
@@ -3574,6 +4355,10 @@ if "result" in st.session_state:
                     brief_config_error = "GROQ_API_KEY is missing."
                 elif brief_provider == "gemini" and not get_app_setting("GEMINI_API_KEY"):
                     brief_config_error = "GEMINI_API_KEY is missing."
+                if brief_config_error:
+                    st.error(
+                        f"Design Brief generation is not configured: {brief_config_error}"
+                    )
                 else:
                     brief_request_id = str(uuid4())
                     brief_label = {"groq": "Groq", "gemini": "Gemini"}[brief_provider]
@@ -3673,26 +4458,44 @@ if "result" in st.session_state:
                 fields_to_change = list(structured_change.get("fields") or [])
                 requested_post_number = structured_change.get("post_number")
                 requested_row_index = structured_change.get("row_index")
-                target_posts = (
-                    [
+                if change_scope == "specific_post":
+                    requested_targets = {
+                        (requested_post_number, requested_row_index)
+                    }
+                    target_posts = [
                         item for item in reviewable_posts
-                        if item["post_number"] == requested_post_number
-                        and item["row_index"] == requested_row_index
+                        if (item["post_number"], item["row_index"])
+                        in requested_targets
                     ]
-                    if change_scope == "specific_post"
-                    else list(reviewable_posts)
-                )
-                if not target_posts:
+                elif change_scope == "specific_posts":
+                    requested_targets = {
+                        (item.get("post_number"), item.get("row_index"))
+                        for item in structured_change.get("posts") or []
+                    }
+                    target_posts = [
+                        item for item in reviewable_posts
+                        if (item["post_number"], item["row_index"])
+                        in requested_targets
+                    ]
+                else:
+                    requested_targets = set()
+                    target_posts = list(reviewable_posts)
+                if not target_posts or (
+                    requested_targets and len(target_posts) != len(requested_targets)
+                ):
                     st.error(
-                        "The Senior's selected post no longer matches this calendar version. "
+                        "One or more Senior-selected posts no longer match this calendar version. "
                         "Create a fresh review request before regenerating."
                     )
                 else:
-                    scope_text = (
-                        f"Post {target_posts[0]['post_number']}"
-                        if change_scope == "specific_post"
-                        else "Whole Calendar"
-                    )
+                    if change_scope == "specific_post":
+                        scope_text = f"Post {target_posts[0]['post_number']}"
+                    elif change_scope == "specific_posts":
+                        scope_text = "Posts " + ", ".join(
+                            str(item["post_number"]) for item in target_posts
+                        )
+                    else:
+                        scope_text = "Whole Calendar"
                     st.markdown("### Regenerate Requested Fields")
                     st.markdown(f"**Scope:** {scope_text}")
                     st.markdown(f"**Fields:** {', '.join(fields_to_change)}")
@@ -3736,6 +4539,11 @@ if "result" in st.session_state:
                             revision_config_error = "GROQ_API_KEY is missing."
                         elif revision_provider == "gemini" and not get_app_setting("GEMINI_API_KEY"):
                             revision_config_error = "GEMINI_API_KEY is missing."
+                        if revision_config_error:
+                            st.error(
+                                "Requested-field regeneration is not configured: "
+                                f"{revision_config_error}"
+                            )
                         else:
                             revision_request_id = str(uuid4())
                             revision_prompt = build_field_revision_prompt(
@@ -3849,6 +4657,7 @@ if "result" in st.session_state:
                                                 "client_metadata"
                                             ),
                                             generation_metadata=revision_generation_metadata,
+                                            marketing_draft=True,
                                         )
                                         campaign_store.append_event(
                                             campaign_id,
@@ -3886,11 +4695,11 @@ if "result" in st.session_state:
                                         load_campaign_into_session(
                                             campaign_store, campaign_id
                                         )
-                                        st.session_state["status"] = "pending_senior_review"
+                                        st.session_state["status"] = "marketing_draft"
                                         st.success(
                                             f"Requested fields regenerated. Calendar Version "
-                                            f"{new_version['version']} is now pending Senior "
-                                            "approval again."
+                                            f"{new_version['version']} is now a Marketing Draft. "
+                                            "Review it before resubmitting to the Senior."
                                         )
                                         st.rerun()
             else:
@@ -3911,7 +4720,12 @@ if "result" in st.session_state:
                     "For this older request, create a fresh Senior review link if you want "
                     "field-specific control such as SEO Keywords only."
                 )
-    elif campaign_store is not None and campaign_id and latest_calendar is not None:
+    elif (
+        campaign_store is not None
+        and campaign_id
+        and latest_calendar is not None
+        and campaign_status in {"pending_senior_review", "pending_review"}
+    ):
         st.warning("Status: Pending Senior Review — Excel download is locked.")
         st.markdown("### Send for Senior Approval")
         st.caption(
@@ -3978,6 +4792,18 @@ if "result" in st.session_state:
     ):
         for key in CALENDAR_SESSION_KEYS:
             st.session_state.pop(key, None)
+        campaign_state_prefixes = (
+            "senior_review_url_",
+            "marketing_draft_editor_",
+            "marketing_draft_note_",
+            "submit_marketing_draft_confirm_",
+            "design_brief_candidate_",
+            "manual_brief_",
+            "brief_regen_",
+        )
+        for session_key in list(st.session_state):
+            if session_key.startswith(campaign_state_prefixes):
+                st.session_state.pop(session_key, None)
         st.rerun()
 
 if campaign_store is not None:

@@ -564,7 +564,10 @@ class PublishingStore:
                 ),
             )
             connection.commit()
-        return self.get_job_metrics(clean_id, metric_window=window)
+        saved_rows = self.get_job_metrics(clean_id, metric_window=window)
+        if not saved_rows:
+            raise PublishingStoreError("Saved analytics could not be reloaded.")
+        return saved_rows[0]
 
     def get_job_metrics(
         self,

@@ -23,17 +23,19 @@ from uuid import UUID, uuid4
 
 from content_package import (
     REEL_SCRIPT_FORMATS,
+    REEL_SCRIPT_NOT_APPLICABLE,
     REVISION_FIELDS,
     require_supported_calendar_headers,
 )
 from design_brief import normalize_design_brief
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 CAMPAIGN_STATUSES = frozenset(
     {
         "generating",
         "generation_unknown",
+        "marketing_draft",
         "pending_senior_review",
         "pending_client_review",
         "revision_required",
@@ -48,6 +50,7 @@ CAMPAIGN_STATUSES = frozenset(
 ALLOWED_STATUS_TRANSITIONS = {
     "generating": frozenset(
         {
+            "marketing_draft",
             "pending_senior_review",
             "pending_review",
             "generation_failed",
@@ -55,7 +58,8 @@ ALLOWED_STATUS_TRANSITIONS = {
         }
     ),
     "generation_unknown": frozenset({"generating"}),
-    "pending_senior_review": frozenset({"generating"}),
+    "marketing_draft": frozenset({"generating", "pending_senior_review"}),
+    "pending_senior_review": frozenset({"generating", "marketing_draft"}),
     "pending_client_review": frozenset({"generating"}),
     "revision_required": frozenset({"generating"}),
     "fully_approved": frozenset(),
@@ -70,7 +74,9 @@ MAX_APPROVER_NAME_CHARS = 200
 MAX_APPROVER_EMAIL_CHARS = 320
 MAX_APPROVAL_FEEDBACK_CHARS = 5_000
 MAX_REVISION_DESCRIPTION_CHARS = 5_000
-REVISION_SCOPES = frozenset({"specific_post", "whole_calendar"})
+REVISION_SCOPES = frozenset(
+    {"specific_post", "specific_posts", "whole_calendar"}
+)
 MAX_RECIPIENT_NAME_CHARS = 200
 MAX_MANUAL_SHARE_NOTE_CHARS = 2_000
 MAX_DEDUPE_KEY_CHARS = 300
@@ -360,6 +366,7 @@ class CampaignStore:
         client_metadata: Mapping[str, Any] | None = None,
         generation_metadata: Mapping[str, Any] | None = None,
         mark_pending_review: bool = False,
+        mark_marketing_draft: bool = False,
     ) -> dict[str, Any]:
         """Append an immutable generated calendar version.
 
@@ -369,6 +376,88 @@ class CampaignStore:
 
         if not isinstance(mark_pending_review, bool):
             raise TypeError("mark_pending_review must be a boolean.")
+        if not isinstance(mark_marketing_draft, bool):
+            raise TypeError("mark_marketing_draft must be a boolean.")
+        if mark_pending_review and mark_marketing_draft:
+            raise ValueError(
+                "A calendar cannot enter marketing draft and Senior review at once."
+            )
+        completion_status = (
+            "pending_senior_review"
+            if mark_pending_review
+            else "marketing_draft" if mark_marketing_draft else None
+        )
+        return self._append_calendar_version(
+            campaign_id,
+            headers,
+            rows,
+            client_metadata=client_metadata,
+            generation_metadata=generation_metadata,
+            allowed_statuses=frozenset({"generating"}),
+            invalid_status_message=(
+                "Calendar versions can only be saved while a campaign is generating."
+            ),
+            completion_status=completion_status,
+            completion_event_type="generation_succeeded",
+        )
+
+    def save_marketing_draft_version(
+        self,
+        campaign_id: str,
+        headers: Sequence[str],
+        rows: Sequence[Any],
+        *,
+        expected_calendar_version_id: str,
+        client_metadata: Mapping[str, Any] | None = None,
+        generation_metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append an immutable marketing edit and keep it out of Senior review.
+
+        Saving while Senior review is pending atomically withdraws that version
+        and revokes its active review links, so a reviewer cannot approve stale
+        content while the marketing team is editing it.
+        """
+
+        clean_expected_id = _canonical_uuid(
+            expected_calendar_version_id, "expected_calendar_version_id"
+        )
+        return self._append_calendar_version(
+            campaign_id,
+            headers,
+            rows,
+            client_metadata=client_metadata,
+            generation_metadata=generation_metadata,
+            allowed_statuses=frozenset(
+                {"marketing_draft", "pending_senior_review"}
+            ),
+            invalid_status_message=(
+                "Marketing draft versions can be saved only before a Senior decision."
+            ),
+            completion_status="marketing_draft",
+            completion_event_type="marketing_draft_saved",
+            revoke_senior_links=True,
+            expected_calendar_version_id=clean_expected_id,
+            marketing_edit_only=True,
+        )
+
+    def _append_calendar_version(
+        self,
+        campaign_id: str,
+        headers: Sequence[str],
+        rows: Sequence[Any],
+        *,
+        client_metadata: Mapping[str, Any] | None,
+        generation_metadata: Mapping[str, Any] | None,
+        allowed_statuses: frozenset[str],
+        invalid_status_message: str,
+        completion_status: str | None,
+        completion_event_type: str,
+        revoke_senior_links: bool = False,
+        expected_calendar_version_id: str | None = None,
+        marketing_edit_only: bool = False,
+    ) -> dict[str, Any]:
+        """Shared atomic append used by generation and marketing draft edits."""
+
         clean_id = _canonical_uuid(campaign_id, "campaign_id")
         header_values = _validate_headers(headers)
         row_values = _validate_rows(rows)
@@ -400,9 +489,69 @@ class CampaignStore:
             ).fetchone()
             if campaign is None:
                 raise RecordNotFound(f"Campaign {clean_id} was not found.")
-            if campaign["status"] != "generating":
-                raise InvalidStatusTransition(
-                    "Calendar versions can only be saved while a campaign is generating."
+            source_status = campaign["status"]
+            if source_status not in allowed_statuses:
+                raise InvalidStatusTransition(invalid_status_message)
+            latest = connection.execute(
+                "SELECT * FROM calendar_versions WHERE campaign_id=? "
+                "ORDER BY version DESC LIMIT 1",
+                (clean_id,),
+            ).fetchone()
+            if expected_calendar_version_id is not None and (
+                latest is None or latest["id"] != expected_calendar_version_id
+            ):
+                raise StoreConflict(
+                    "The marketing draft changed after it was loaded; refresh and try again."
+                )
+            if marketing_edit_only:
+                if latest is None:
+                    raise StoreConflict("The marketing draft has no source version.")
+                source_client_metadata = _deserialize_json(
+                    latest["client_metadata_json"]
+                )
+                if (
+                    client_metadata is not None
+                    and client_metadata_value != source_client_metadata
+                ):
+                    raise StoreConflict(
+                        "Client metadata cannot be changed in a marketing draft."
+                    )
+                client_metadata_value = source_client_metadata
+                client_metadata_json = _serialize_json(
+                    client_metadata_value, "client_metadata"
+                )
+                source_generation_metadata = _deserialize_json(
+                    latest["generation_metadata_json"]
+                )
+                conflicting_metadata = {
+                    key
+                    for key in generation_metadata_value.keys()
+                    & source_generation_metadata.keys()
+                    if generation_metadata_value[key]
+                    != source_generation_metadata[key]
+                }
+                if conflicting_metadata:
+                    raise StoreConflict(
+                        "Generation provenance cannot be replaced in a marketing draft."
+                    )
+                generation_metadata_value = {
+                    **source_generation_metadata,
+                    **generation_metadata_value,
+                }
+                generation_metadata_json = _serialize_json(
+                    generation_metadata_value, "generation_metadata"
+                )
+                _validate_marketing_draft_edit(
+                    _deserialize_json(latest["headers_json"]),
+                    _deserialize_json(latest["rows_json"]),
+                    header_values,
+                    row_values,
+                )
+                content_hash = _calendar_content_hash(
+                    header_values,
+                    row_values,
+                    client_metadata_value,
+                    generation_metadata_value,
                 )
             next_version = connection.execute(
                 """
@@ -437,26 +586,56 @@ class CampaignStore:
                 campaign_id=clean_id,
                 event_type="calendar_version_saved",
                 details={"calendar_version_id": version_id, "version": next_version},
-                from_status="generating",
-                to_status="generating",
+                from_status=source_status,
+                to_status=source_status,
                 timestamp=timestamp,
             )
-            if mark_pending_review:
+            if revoke_senior_links:
                 connection.execute(
-                    "UPDATE campaigns SET status = 'pending_senior_review', "
-                    "updated_at = ? WHERE id = ?",
+                    "UPDATE senior_review_links SET status='revoked',revoked_at=? "
+                    "WHERE campaign_id=? AND status='pending'",
                     (timestamp, clean_id),
+                )
+                active_review_ids = [
+                    row["id"]
+                    for row in connection.execute(
+                        "SELECT id FROM review_requests WHERE campaign_id=? "
+                        "AND role='senior' AND status IN ('pending','opened')",
+                        (clean_id,),
+                    ).fetchall()
+                ]
+                for review_request_id in active_review_ids:
+                    connection.execute(
+                        "UPDATE review_requests SET status='revoked',revoked_at=? "
+                        "WHERE id=?",
+                        (timestamp, review_request_id),
+                    )
+                    connection.execute(
+                        "UPDATE review_sessions SET consumed_at=COALESCE(consumed_at,?) "
+                        "WHERE review_request_id=?",
+                        (timestamp, review_request_id),
+                    )
+                    connection.execute(
+                        "UPDATE notification_outbox SET status='cancelled',updated_at=? "
+                        "WHERE review_request_id=? "
+                        "AND status IN ('pending','processing')",
+                        (timestamp, review_request_id),
+                    )
+            if completion_status is not None:
+                connection.execute(
+                    "UPDATE campaigns SET status=?,updated_at=? WHERE id=?",
+                    (completion_status, timestamp, clean_id),
                 )
                 self._insert_event(
                     connection,
                     campaign_id=clean_id,
-                    event_type="generation_succeeded",
+                    event_type=completion_event_type,
                     details={
                         "calendar_version_id": version_id,
                         "version": next_version,
                     },
-                    from_status="generating",
-                    to_status="pending_senior_review",
+                    from_status=source_status,
+                    to_status=completion_status,
                     timestamp=timestamp,
                 )
             connection.commit()
@@ -471,8 +650,17 @@ class CampaignStore:
         *,
         client_metadata: Mapping[str, Any] | None = None,
         generation_metadata: Mapping[str, Any] | None = None,
+        marketing_draft: bool = False,
     ) -> dict[str, Any]:
-        """Atomically save a calendar and move it to senior review."""
+        """Atomically save generated content for marketing or Senior review.
+
+        Existing callers continue to submit directly to Senior review. Set
+        ``marketing_draft=True`` to insert the professional marketing-team edit
+        gate before the content is shared externally.
+        """
+
+        if not isinstance(marketing_draft, bool):
+            raise TypeError("marketing_draft must be a boolean.")
 
         return self.save_calendar_version(
             campaign_id,
@@ -480,8 +668,78 @@ class CampaignStore:
             rows,
             client_metadata=client_metadata,
             generation_metadata=generation_metadata,
-            mark_pending_review=True,
+            mark_pending_review=not marketing_draft,
+            mark_marketing_draft=marketing_draft,
         )
+
+    def submit_marketing_draft_for_review(
+        self,
+        campaign_id: str,
+        calendar_version_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit the latest immutable marketing draft to Senior review."""
+
+        clean_campaign_id = _canonical_uuid(campaign_id, "campaign_id")
+        clean_calendar_id = (
+            _canonical_uuid(calendar_version_id, "calendar_version_id")
+            if calendar_version_id is not None
+            else None
+        )
+        now = _utc_now()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            campaign = connection.execute(
+                "SELECT status FROM campaigns WHERE id=?", (clean_campaign_id,)
+            ).fetchone()
+            if campaign is None:
+                raise RecordNotFound(
+                    f"Campaign {clean_campaign_id} was not found."
+                )
+            if campaign["status"] != "marketing_draft":
+                raise InvalidStatusTransition(
+                    "Only a marketing draft can be submitted to Senior review."
+                )
+            latest = connection.execute(
+                "SELECT * FROM calendar_versions "
+                "WHERE campaign_id=? ORDER BY version DESC LIMIT 1",
+                (clean_campaign_id,),
+            ).fetchone()
+            if latest is None:
+                raise StoreConflict("The marketing draft has no calendar version.")
+            if clean_calendar_id is not None and latest["id"] != clean_calendar_id:
+                raise StoreConflict(
+                    "Only the latest marketing draft can be submitted to Senior review."
+                )
+            calculated_hash = _calendar_content_hash(
+                _deserialize_json(latest["headers_json"]),
+                _deserialize_json(latest["rows_json"]),
+                _deserialize_json(latest["client_metadata_json"]),
+                _deserialize_json(latest["generation_metadata_json"]),
+            )
+            if calculated_hash != latest["content_hash"]:
+                raise StoreConflict(
+                    "The latest marketing draft no longer matches its stored hash."
+                )
+            connection.execute(
+                "UPDATE campaigns SET status='pending_senior_review',updated_at=? "
+                "WHERE id=?",
+                (now, clean_campaign_id),
+            )
+            self._insert_event(
+                connection,
+                campaign_id=clean_campaign_id,
+                event_type="marketing_draft_submitted",
+                details={
+                    "calendar_version_id": latest["id"],
+                    "version": latest["version"],
+                    "content_hash": latest["content_hash"],
+                },
+                from_status="marketing_draft",
+                to_status="pending_senior_review",
+                timestamp=now,
+            )
+            connection.commit()
+        return self.get_campaign(clean_campaign_id)
 
     # Descriptive alias used by review-oriented UI integrations.
     save_calendar_for_review = complete_generation
@@ -884,9 +1142,10 @@ class CampaignStore:
                     """
                     INSERT INTO design_briefs (
                         id,campaign_id,calendar_version_id,content_hash,
-                        post_number,row_index,format,brief_json,
+                        post_number,row_index,format,brief_version,
+                        parent_design_brief_id,revision_type,revision_note,brief_json,
                         generation_metadata_json,created_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         str(uuid4()),
@@ -896,6 +1155,10 @@ class CampaignStore:
                         post_number,
                         row_index,
                         normalized_brief["format"],
+                        1,
+                        None,
+                        "generated",
+                        "",
                         _serialize_json(normalized_brief, "design_brief"),
                         metadata_json,
                         now,
@@ -923,10 +1186,228 @@ class CampaignStore:
 
         return self.list_design_briefs(clean_campaign_id, clean_calendar_id)
 
+    def revise_design_brief(
+        self,
+        campaign_id: str,
+        calendar_version_id: str,
+        content_hash: str,
+        post_number: int,
+        brief: Mapping[str, Any],
+        *,
+        expected_brief_id: str,
+        expected_brief_version: int | None = None,
+        revision_type: str = "manual_edit",
+        revision_note: str = "",
+        generation_metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append one optimistic, immutable design-brief revision.
+
+        A brief becomes operational source material as soon as a creative is
+        created from it. Revisions are therefore blocked once any creative
+        history exists for the post; callers must revise the brief first.
+        """
+
+        clean_campaign_id = _canonical_uuid(campaign_id, "campaign_id")
+        clean_calendar_id = _canonical_uuid(
+            calendar_version_id, "calendar_version_id"
+        )
+        clean_hash = _sha256_hash(content_hash, "content_hash")
+        if (
+            not isinstance(post_number, int)
+            or isinstance(post_number, bool)
+            or post_number < 1
+        ):
+            raise ValueError("post_number must be a positive integer.")
+        clean_expected_id = _canonical_uuid(
+            expected_brief_id, "expected_brief_id"
+        )
+        if expected_brief_version is not None and (
+            not isinstance(expected_brief_version, int)
+            or isinstance(expected_brief_version, bool)
+            or expected_brief_version < 1
+        ):
+            raise ValueError("expected_brief_version must be a positive integer.")
+        clean_revision_type = _approval_choice(
+            revision_type,
+            "revision_type",
+            {"manual_edit", "regenerated"},
+        )
+        clean_revision_note = _bounded_optional_text(
+            revision_note, "revision_note", max_length=2_000
+        )
+        metadata = _require_mapping(generation_metadata, "generation_metadata")
+        metadata_json = _serialize_json(metadata, "generation_metadata")
+        now = _utc_now()
+        new_brief_id = str(uuid4())
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            campaign = connection.execute(
+                "SELECT * FROM campaigns WHERE id=?", (clean_campaign_id,)
+            ).fetchone()
+            if campaign is None:
+                raise RecordNotFound(
+                    f"Campaign {clean_campaign_id} was not found."
+                )
+            if campaign["status"] not in {"fully_approved", "approved"}:
+                raise InvalidStatusTransition(
+                    "Design briefs can be revised only after final Senior approval."
+                )
+            calendar = connection.execute(
+                "SELECT * FROM calendar_versions WHERE id=? AND campaign_id=?",
+                (clean_calendar_id, clean_campaign_id),
+            ).fetchone()
+            if calendar is None:
+                raise RecordNotFound(
+                    "That calendar version does not belong to this campaign."
+                )
+            latest_calendar = connection.execute(
+                "SELECT id FROM calendar_versions WHERE campaign_id=? "
+                "ORDER BY version DESC LIMIT 1",
+                (clean_campaign_id,),
+            ).fetchone()
+            if latest_calendar is None or latest_calendar["id"] != clean_calendar_id:
+                raise StoreConflict(
+                    "Design briefs can be revised only for the latest content version."
+                )
+            calculated_hash = _calendar_content_hash(
+                _deserialize_json(calendar["headers_json"]),
+                _deserialize_json(calendar["rows_json"]),
+                _deserialize_json(calendar["client_metadata_json"]),
+                _deserialize_json(calendar["generation_metadata_json"]),
+            )
+            if calculated_hash != calendar["content_hash"]:
+                raise StoreConflict(
+                    "The approved content no longer matches its stored hash."
+                )
+            if calculated_hash != clean_hash:
+                raise StoreConflict(
+                    "The design brief revision does not match the approved content hash."
+                )
+            if connection.execute(
+                "SELECT 1 FROM approvals WHERE campaign_id=? "
+                "AND calendar_version_id=? AND role='senior' "
+                "AND decision='approved' AND content_hash=?",
+                (clean_campaign_id, clean_calendar_id, calculated_hash),
+            ).fetchone() is None:
+                raise InvalidStatusTransition(
+                    "A hash-matched Senior approval is required before revising briefs."
+                )
+            latest_brief = connection.execute(
+                "SELECT * FROM design_briefs WHERE campaign_id=? "
+                "AND calendar_version_id=? AND post_number=? "
+                "ORDER BY brief_version DESC LIMIT 1",
+                (clean_campaign_id, clean_calendar_id, post_number),
+            ).fetchone()
+            if latest_brief is None:
+                raise RecordNotFound(
+                    "Generate this post's Design Brief before revising it."
+                )
+            if latest_brief["id"] != clean_expected_id or (
+                expected_brief_version is not None
+                and latest_brief["brief_version"] != expected_brief_version
+            ):
+                raise StoreConflict(
+                    "The Design Brief changed after it was loaded; refresh and try again."
+                )
+            if connection.execute(
+                "SELECT 1 FROM creative_assets WHERE campaign_id=? "
+                "AND calendar_version_id=? AND post_number=? LIMIT 1",
+                (clean_campaign_id, clean_calendar_id, post_number),
+            ).fetchone() is not None:
+                raise StoreConflict(
+                    "A Design Brief cannot be revised after creative work has started "
+                    "for that post."
+                )
+            headers = list(
+                require_supported_calendar_headers(
+                    _deserialize_json(calendar["headers_json"])
+                )
+            )
+            stored_rows = _deserialize_json(calendar["rows_json"])
+            content_rows = [
+                (row_index, row)
+                for row_index, row in enumerate(stored_rows)
+                if isinstance(row, list) and len(row) == len(headers)
+            ]
+            if post_number > len(content_rows):
+                raise ValueError("The selected post is outside this calendar version.")
+            expected_row_index, content_row = content_rows[post_number - 1]
+            if expected_row_index != latest_brief["row_index"]:
+                raise StoreConflict(
+                    "The Design Brief no longer matches its source post."
+                )
+            normalized_brief = normalize_design_brief(
+                brief,
+                expected_post_number=post_number,
+                expected_format=str(content_row[headers.index("Format")]),
+            )
+            if normalized_brief == _deserialize_json(latest_brief["brief_json"]):
+                raise StoreConflict("The revised Design Brief has no changes to save.")
+            next_version = latest_brief["brief_version"] + 1
+            connection.execute(
+                """
+                INSERT INTO design_briefs (
+                    id,campaign_id,calendar_version_id,content_hash,
+                    post_number,row_index,format,brief_version,
+                    parent_design_brief_id,revision_type,revision_note,brief_json,
+                    generation_metadata_json,created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    new_brief_id,
+                    clean_campaign_id,
+                    clean_calendar_id,
+                    calculated_hash,
+                    post_number,
+                    expected_row_index,
+                    normalized_brief["format"],
+                    next_version,
+                    latest_brief["id"],
+                    clean_revision_type,
+                    clean_revision_note,
+                    _serialize_json(normalized_brief, "design_brief"),
+                    metadata_json,
+                    now,
+                ),
+            )
+            self._insert_event(
+                connection,
+                campaign_id=clean_campaign_id,
+                event_type="design_brief_revised",
+                details={
+                    "design_brief_id": new_brief_id,
+                    "parent_design_brief_id": latest_brief["id"],
+                    "calendar_version_id": clean_calendar_id,
+                    "post_number": post_number,
+                    "brief_version": next_version,
+                    "revision_type": clean_revision_type,
+                    "content_hash": calculated_hash,
+                },
+                from_status=campaign["status"],
+                to_status=campaign["status"],
+                timestamp=now,
+            )
+            revised = connection.execute(
+                "SELECT * FROM design_briefs WHERE id=?", (new_brief_id,)
+            ).fetchone()
+            connection.commit()
+        return _design_brief_from_row(revised)
+
+    # Alternative name used by integrations that treat every edit as a save.
+    save_design_brief_revision = revise_design_brief
+
     def list_design_briefs(
-        self, campaign_id: str, calendar_version_id: str
+        self,
+        campaign_id: str,
+        calendar_version_id: str,
+        *,
+        latest_only: bool = True,
     ) -> list[dict[str, Any]]:
-        """Return hash-verified design briefs for one exact content version."""
+        """Return latest briefs by default, or immutable per-post history."""
+
+        if not isinstance(latest_only, bool):
+            raise TypeError("latest_only must be a boolean.")
 
         clean_campaign_id = _canonical_uuid(campaign_id, "campaign_id")
         clean_calendar_id = _canonical_uuid(
@@ -951,17 +1432,43 @@ class CampaignStore:
                 raise StoreConflict(
                     "The content version no longer matches its stored hash."
                 )
-            rows = connection.execute(
-                "SELECT * FROM design_briefs WHERE campaign_id=? AND calendar_version_id=? "
-                "ORDER BY post_number ASC",
-                (clean_campaign_id, clean_calendar_id),
-            ).fetchall()
+            if latest_only:
+                rows = connection.execute(
+                    "SELECT brief.* FROM design_briefs AS brief "
+                    "WHERE brief.campaign_id=? AND brief.calendar_version_id=? "
+                    "AND NOT EXISTS (SELECT 1 FROM design_briefs AS newer "
+                    "WHERE newer.campaign_id=brief.campaign_id "
+                    "AND newer.calendar_version_id=brief.calendar_version_id "
+                    "AND newer.post_number=brief.post_number "
+                    "AND newer.brief_version>brief.brief_version) "
+                    "ORDER BY brief.post_number ASC",
+                    (clean_campaign_id, clean_calendar_id),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM design_briefs WHERE campaign_id=? "
+                    "AND calendar_version_id=? "
+                    "ORDER BY post_number ASC,brief_version ASC",
+                    (clean_campaign_id, clean_calendar_id),
+                ).fetchall()
         results = [_design_brief_from_row(row) for row in rows]
         if any(item["content_hash"] != calculated_hash for item in results):
             raise StoreConflict(
                 "Stored design briefs do not match the approved content hash."
             )
         return results
+
+    def list_design_brief_history(
+        self, campaign_id: str, calendar_version_id: str
+    ) -> list[dict[str, Any]]:
+        """Return every immutable design-brief version in stable order."""
+
+        return self.list_design_briefs(
+            campaign_id, calendar_version_id, latest_only=False
+        )
+
+    # Explicit name for callers that prefer not to rely on the default flag.
+    list_latest_design_briefs = list_design_briefs
 
 
     def save_creative_asset(
@@ -1063,7 +1570,8 @@ class CampaignStore:
                 )
             design_brief = connection.execute(
                 "SELECT * FROM design_briefs WHERE campaign_id=? AND calendar_version_id=? "
-                "AND post_number=? AND content_hash=?",
+                "AND post_number=? AND content_hash=? "
+                "ORDER BY brief_version DESC LIMIT 1",
                 (clean_campaign_id, clean_calendar_id, post_number, calculated_hash),
             ).fetchone()
             if design_brief is None:
@@ -2470,20 +2978,34 @@ class CampaignStore:
                     if isinstance(row, list) and len(row) == expected_columns
                 ]
                 format_index = headers.index("Format")
-                if normalized_change["scope"] == "specific_post":
-                    post_number = normalized_change["post_number"]
-                    if post_number > len(content_rows):
-                        raise ValueError("The selected post is outside this calendar version.")
-                    expected_row_index, selected_row = content_rows[post_number - 1]
-                    if normalized_change["row_index"] != expected_row_index:
-                        raise ValueError("The selected post no longer matches this calendar version.")
+                if normalized_change["scope"] in {
+                    "specific_post", "specific_posts"
+                }:
+                    selected_rows: list[Any] = []
+                    for target in normalized_change["posts"]:
+                        post_number = target["post_number"]
+                        if post_number > len(content_rows):
+                            raise ValueError(
+                                "A selected post is outside this calendar version."
+                            )
+                        expected_row_index, selected_row = content_rows[
+                            post_number - 1
+                        ]
+                        if target["row_index"] != expected_row_index:
+                            raise ValueError(
+                                "A selected post no longer matches this calendar version."
+                            )
+                        selected_rows.append(selected_row)
                     if (
                         "Reel Script" in normalized_change["fields"]
-                        and str(selected_row[format_index]).strip().casefold()
-                        not in REEL_SCRIPT_FORMATS
+                        and not any(
+                            str(row[format_index]).strip().casefold()
+                            in REEL_SCRIPT_FORMATS
+                            for row in selected_rows
+                        )
                     ):
                         raise ValueError(
-                            "Reel Script changes are available only for Reel or Video posts."
+                            "None of the selected posts has a Reel Script to change."
                         )
                 elif "Reel Script" in normalized_change["fields"] and not any(
                     str(row[format_index]).strip().casefold() in REEL_SCRIPT_FORMATS
@@ -2522,8 +3044,9 @@ class CampaignStore:
                     """
                     INSERT INTO senior_change_requests (
                         id,campaign_id,calendar_version_id,approval_id,scope,
-                        post_number,row_index,fields_json,required_changes,created_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                        post_number,row_index,posts_json,fields_json,
+                        required_changes,created_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         change_request_id,
@@ -2533,6 +3056,7 @@ class CampaignStore:
                         normalized_change["scope"],
                         normalized_change["post_number"],
                         normalized_change["row_index"],
+                        _serialize_json(normalized_change["posts"], "posts"),
                         _serialize_json(normalized_change["fields"], "fields"),
                         clean_feedback,
                         now,
@@ -2572,6 +3096,12 @@ class CampaignStore:
                         "change_scope": change_request_row["scope"],
                         "change_fields": _deserialize_json(change_request_row["fields_json"]),
                         "post_number": change_request_row["post_number"],
+                        "post_numbers": [
+                            target["post_number"]
+                            for target in _deserialize_json(
+                                change_request_row["posts_json"]
+                            )
+                        ],
                     }
                 )
             self._insert_event(
@@ -3104,6 +3634,7 @@ class CampaignStore:
             self._ensure_v8_creative_review_schema(connection)
             self._ensure_v9_brand_kit_schema(connection)
             self._ensure_v10_creative_provenance_schema(connection)
+            self._ensure_v11_professional_workflow_schema(connection)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             connection.commit()
 
@@ -3150,7 +3681,9 @@ class CampaignStore:
     def _create_campaigns_v2_table(
         connection: sqlite3.Connection, table_name: str
     ) -> None:
-        if table_name not in {"campaigns", "campaigns_v2_migration"}:
+        if table_name not in {
+            "campaigns", "campaigns_v2_migration", "campaigns_v11_migration"
+        }:
             raise ValueError("Unsupported internal campaign table name.")
         connection.execute(
             f"""
@@ -3162,6 +3695,7 @@ class CampaignStore:
                 status TEXT NOT NULL CHECK (
                     status IN (
                         'generating', 'generation_unknown',
+                        'marketing_draft',
                         'pending_senior_review', 'pending_client_review',
                         'revision_required', 'fully_approved',
                         'pending_review', 'approved', 'rejected',
@@ -3676,9 +4210,12 @@ class CampaignStore:
                 campaign_id TEXT NOT NULL,
                 calendar_version_id TEXT NOT NULL,
                 approval_id TEXT NOT NULL UNIQUE,
-                scope TEXT NOT NULL CHECK (scope IN ('specific_post','whole_calendar')),
+                scope TEXT NOT NULL CHECK (
+                    scope IN ('specific_post','specific_posts','whole_calendar')
+                ),
                 post_number INTEGER,
                 row_index INTEGER,
+                posts_json TEXT NOT NULL,
                 fields_json TEXT NOT NULL,
                 required_changes TEXT NOT NULL CHECK (
                     length(required_changes) BETWEEN 1 AND 5000
@@ -3687,6 +4224,8 @@ class CampaignStore:
                 CHECK (
                     (scope='specific_post' AND post_number IS NOT NULL AND post_number > 0
                      AND row_index IS NOT NULL AND row_index >= 0)
+                    OR
+                    (scope='specific_posts' AND post_number IS NULL AND row_index IS NULL)
                     OR
                     (scope='whole_calendar' AND post_number IS NULL AND row_index IS NULL)
                 ),
@@ -3718,19 +4257,42 @@ class CampaignStore:
                 post_number INTEGER NOT NULL CHECK (post_number > 0),
                 row_index INTEGER NOT NULL CHECK (row_index >= 0),
                 format TEXT NOT NULL,
+                brief_version INTEGER NOT NULL CHECK (brief_version > 0),
+                parent_design_brief_id TEXT,
+                revision_type TEXT NOT NULL CHECK (
+                    revision_type IN ('generated','manual_edit','regenerated')
+                ),
+                revision_note TEXT NOT NULL,
                 brief_json TEXT NOT NULL,
                 generation_metadata_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                UNIQUE (campaign_id, calendar_version_id, post_number),
+                UNIQUE (
+                    campaign_id, calendar_version_id, post_number, brief_version
+                ),
                 FOREIGN KEY (campaign_id, calendar_version_id)
-                    REFERENCES calendar_versions(campaign_id, id) ON DELETE RESTRICT
+                    REFERENCES calendar_versions(campaign_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (parent_design_brief_id)
+                    REFERENCES design_briefs(id) ON DELETE RESTRICT
             )
             """
         )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS design_briefs_version_idx "
-            "ON design_briefs(campaign_id,calendar_version_id,post_number)"
-        )
+        existing_brief_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(design_briefs)"
+            ).fetchall()
+        }
+        if "brief_version" in existing_brief_columns:
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS design_briefs_version_idx "
+                "ON design_briefs(campaign_id,calendar_version_id,"
+                "post_number,brief_version)"
+            )
+        else:
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS design_briefs_version_idx "
+                "ON design_briefs(campaign_id,calendar_version_id,post_number)"
+            )
 
 
     @staticmethod
@@ -3914,6 +4476,305 @@ class CampaignStore:
                 )
 
     @staticmethod
+    def _ensure_v11_professional_workflow_schema(
+        connection: sqlite3.Connection,
+    ) -> None:
+        """Migrate draft states, multi-post changes, and versioned briefs."""
+
+        campaign_sql_row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='campaigns'"
+        ).fetchone()
+        campaign_sql = (
+            (campaign_sql_row["sql"] or "").lower()
+            if campaign_sql_row is not None
+            else ""
+        )
+        change_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(senior_change_requests)"
+            ).fetchall()
+        }
+        change_sql_row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='senior_change_requests'"
+        ).fetchone()
+        change_sql = (
+            (change_sql_row["sql"] or "").lower()
+            if change_sql_row is not None
+            else ""
+        )
+        brief_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(design_briefs)"
+            ).fetchall()
+        }
+        migrate_campaigns = "marketing_draft" not in campaign_sql
+        migrate_changes = (
+            "posts_json" not in change_columns
+            or "specific_posts" not in change_sql
+        )
+        required_brief_columns = {
+            "brief_version",
+            "parent_design_brief_id",
+            "revision_type",
+            "revision_note",
+        }
+        migrate_briefs = not required_brief_columns.issubset(brief_columns)
+
+        if migrate_campaigns or migrate_changes or migrate_briefs:
+            # SQLite cannot widen CHECK/UNIQUE constraints in place. Rebuild only
+            # the affected tables with FK enforcement briefly disabled, then let
+            # the caller's foreign_key_check validate the complete migration.
+            connection.commit()
+            connection.execute("PRAGMA foreign_keys = OFF")
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                if migrate_campaigns:
+                    connection.execute(
+                        "DROP TABLE IF EXISTS campaigns_v11_migration"
+                    )
+                    CampaignStore._create_campaigns_v2_table(
+                        connection, "campaigns_v11_migration"
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO campaigns_v11_migration (
+                            id,client_id,external_id,request_id,status,
+                            intake_json,created_at,updated_at
+                        )
+                        SELECT id,client_id,external_id,request_id,status,
+                               intake_json,created_at,updated_at
+                        FROM campaigns
+                        """
+                    )
+                    connection.execute("DROP TABLE campaigns")
+                    connection.execute(
+                        "ALTER TABLE campaigns_v11_migration RENAME TO campaigns"
+                    )
+
+                if migrate_changes:
+                    legacy_changes = connection.execute(
+                        "SELECT * FROM senior_change_requests"
+                    ).fetchall()
+                    connection.execute(
+                        "DROP TABLE IF EXISTS senior_change_requests_v11_migration"
+                    )
+                    connection.execute(
+                        """
+                        CREATE TABLE senior_change_requests_v11_migration (
+                            id TEXT PRIMARY KEY,
+                            campaign_id TEXT NOT NULL,
+                            calendar_version_id TEXT NOT NULL,
+                            approval_id TEXT NOT NULL UNIQUE,
+                            scope TEXT NOT NULL CHECK (
+                                scope IN (
+                                    'specific_post','specific_posts','whole_calendar'
+                                )
+                            ),
+                            post_number INTEGER,
+                            row_index INTEGER,
+                            posts_json TEXT NOT NULL,
+                            fields_json TEXT NOT NULL,
+                            required_changes TEXT NOT NULL CHECK (
+                                length(required_changes) BETWEEN 1 AND 5000
+                            ),
+                            created_at TEXT NOT NULL,
+                            CHECK (
+                                (scope='specific_post' AND post_number IS NOT NULL
+                                 AND post_number > 0 AND row_index IS NOT NULL
+                                 AND row_index >= 0)
+                                OR
+                                (scope='specific_posts' AND post_number IS NULL
+                                 AND row_index IS NULL)
+                                OR
+                                (scope='whole_calendar' AND post_number IS NULL
+                                 AND row_index IS NULL)
+                            ),
+                            FOREIGN KEY (campaign_id, calendar_version_id)
+                                REFERENCES calendar_versions(campaign_id, id)
+                                ON DELETE RESTRICT,
+                            FOREIGN KEY (approval_id) REFERENCES approvals(id)
+                                ON DELETE RESTRICT
+                        )
+                        """
+                    )
+                    for legacy in legacy_changes:
+                        legacy_posts = (
+                            [
+                                {
+                                    "post_number": legacy["post_number"],
+                                    "row_index": legacy["row_index"],
+                                }
+                            ]
+                            if legacy["scope"] == "specific_post"
+                            else []
+                        )
+                        connection.execute(
+                            """
+                            INSERT INTO senior_change_requests_v11_migration (
+                                id,campaign_id,calendar_version_id,approval_id,
+                                scope,post_number,row_index,posts_json,fields_json,
+                                required_changes,created_at
+                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                            """,
+                            (
+                                legacy["id"],
+                                legacy["campaign_id"],
+                                legacy["calendar_version_id"],
+                                legacy["approval_id"],
+                                legacy["scope"],
+                                legacy["post_number"],
+                                legacy["row_index"],
+                                _serialize_json(legacy_posts, "posts"),
+                                legacy["fields_json"],
+                                legacy["required_changes"],
+                                legacy["created_at"],
+                            ),
+                        )
+                    connection.execute("DROP TABLE senior_change_requests")
+                    connection.execute(
+                        "ALTER TABLE senior_change_requests_v11_migration "
+                        "RENAME TO senior_change_requests"
+                    )
+
+                if migrate_briefs:
+                    legacy_briefs = connection.execute(
+                        "SELECT * FROM design_briefs"
+                    ).fetchall()
+                    connection.execute(
+                        "DROP TABLE IF EXISTS design_briefs_v11_migration"
+                    )
+                    connection.execute(
+                        """
+                        CREATE TABLE design_briefs_v11_migration (
+                            id TEXT PRIMARY KEY,
+                            campaign_id TEXT NOT NULL,
+                            calendar_version_id TEXT NOT NULL,
+                            content_hash TEXT NOT NULL CHECK (
+                                length(content_hash)=64
+                                AND content_hash NOT GLOB '*[^0-9a-f]*'
+                            ),
+                            post_number INTEGER NOT NULL CHECK (post_number > 0),
+                            row_index INTEGER NOT NULL CHECK (row_index >= 0),
+                            format TEXT NOT NULL,
+                            brief_version INTEGER NOT NULL CHECK (brief_version > 0),
+                            parent_design_brief_id TEXT,
+                            revision_type TEXT NOT NULL CHECK (
+                                revision_type IN (
+                                    'generated','manual_edit','regenerated'
+                                )
+                            ),
+                            revision_note TEXT NOT NULL,
+                            brief_json TEXT NOT NULL,
+                            generation_metadata_json TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            UNIQUE (
+                                campaign_id,calendar_version_id,
+                                post_number,brief_version
+                            ),
+                            FOREIGN KEY (campaign_id, calendar_version_id)
+                                REFERENCES calendar_versions(campaign_id, id)
+                                ON DELETE RESTRICT,
+                            FOREIGN KEY (parent_design_brief_id)
+                                REFERENCES design_briefs_v11_migration(id)
+                                ON DELETE RESTRICT
+                        )
+                        """
+                    )
+                    for legacy in legacy_briefs:
+                        connection.execute(
+                            """
+                            INSERT INTO design_briefs_v11_migration (
+                                id,campaign_id,calendar_version_id,content_hash,
+                                post_number,row_index,format,brief_version,
+                                parent_design_brief_id,revision_type,revision_note,
+                                brief_json,generation_metadata_json,created_at
+                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            """,
+                            (
+                                legacy["id"],
+                                legacy["campaign_id"],
+                                legacy["calendar_version_id"],
+                                legacy["content_hash"],
+                                legacy["post_number"],
+                                legacy["row_index"],
+                                legacy["format"],
+                                1,
+                                None,
+                                "generated",
+                                "",
+                                legacy["brief_json"],
+                                legacy["generation_metadata_json"],
+                                legacy["created_at"],
+                            ),
+                        )
+                    connection.execute("DROP TABLE design_briefs")
+                    connection.execute(
+                        "ALTER TABLE design_briefs_v11_migration "
+                        "RENAME TO design_briefs"
+                    )
+                connection.commit()
+            except Exception:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+            finally:
+                connection.execute("PRAGMA foreign_keys = ON")
+
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS senior_change_requests_campaign_idx "
+            "ON senior_change_requests(campaign_id,calendar_version_id,created_at)"
+        )
+        design_brief_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(design_briefs)"
+            ).fetchall()
+        }
+        if "brief_version" in design_brief_columns:
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS design_briefs_version_idx "
+                "ON design_briefs(campaign_id,calendar_version_id,"
+                "post_number,brief_version)"
+            )
+        else:
+            # The v11 migration below rebuilds legacy tables and replaces this
+            # compatibility index inside the same initialization pass.
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS design_briefs_version_idx "
+                "ON design_briefs(campaign_id,calendar_version_id,post_number)"
+            )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS design_briefs_v11_no_update
+            BEFORE UPDATE ON design_briefs
+            BEGIN
+                SELECT RAISE(ABORT, 'Design Brief versions are immutable');
+            END
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS design_briefs_v11_no_delete
+            BEFORE DELETE ON design_briefs
+            BEGIN
+                SELECT RAISE(ABORT, 'Design Brief versions are append-only');
+            END
+            """
+        )
+
+        connection.execute(
+            'CREATE INDEX IF NOT EXISTS campaigns_client_idx '
+            'ON campaigns(client_id, created_at DESC)'
+        )
+        connection.execute(
+            'CREATE INDEX IF NOT EXISTS campaigns_external_idx '
+            'ON campaigns(external_id)'
+        )
+
+    @staticmethod
     def _ensure_v3_indexes_and_triggers(connection: sqlite3.Connection) -> None:
         statements = (
             "CREATE INDEX IF NOT EXISTS review_recipients_campaign_idx "
@@ -4049,6 +4910,7 @@ def _normalize_senior_change_request(
         "required_changes",
         max_length=MAX_REVISION_DESCRIPTION_CHARS,
     )
+    posts: list[dict[str, int]]
     if scope == "specific_post":
         post_number = value.get("post_number")
         row_index = value.get("row_index")
@@ -4062,14 +4924,67 @@ def _normalize_senior_change_request(
             or row_index < 0
         ):
             raise ValueError("row_index must be a non-negative integer.")
+        posts = [{"post_number": post_number, "row_index": row_index}]
+    elif scope == "specific_posts":
+        raw_posts = value.get("posts")
+        if (
+            isinstance(raw_posts, (str, bytes, bytearray))
+            or not isinstance(raw_posts, Sequence)
+        ):
+            raise TypeError("posts must be a list of selected post objects.")
+        posts = []
+        seen_post_numbers: set[int] = set()
+        seen_row_indexes: set[int] = set()
+        for raw_post in raw_posts:
+            if not isinstance(raw_post, Mapping):
+                raise TypeError("Each selected post must be an object.")
+            selected_post_number = raw_post.get("post_number")
+            selected_row_index = raw_post.get("row_index")
+            if (
+                not isinstance(selected_post_number, int)
+                or isinstance(selected_post_number, bool)
+                or selected_post_number < 1
+            ):
+                raise ValueError(
+                    "Every selected post_number must be a positive integer."
+                )
+            if (
+                not isinstance(selected_row_index, int)
+                or isinstance(selected_row_index, bool)
+                or selected_row_index < 0
+            ):
+                raise ValueError(
+                    "Every selected row_index must be a non-negative integer."
+                )
+            if selected_post_number in seen_post_numbers:
+                raise ValueError("A post can be selected only once.")
+            if selected_row_index in seen_row_indexes:
+                raise ValueError("A calendar row can be selected only once.")
+            seen_post_numbers.add(selected_post_number)
+            seen_row_indexes.add(selected_row_index)
+            posts.append(
+                {
+                    "post_number": selected_post_number,
+                    "row_index": selected_row_index,
+                }
+            )
+        if len(posts) < 2:
+            raise ValueError(
+                "Select at least two posts, or use specific_post for one post."
+            )
+        posts.sort(key=lambda item: item["post_number"])
+        post_number = None
+        row_index = None
     else:
         post_number = None
         row_index = None
+        posts = []
 
     return {
         "scope": scope,
         "post_number": post_number,
         "row_index": row_index,
+        "posts": posts,
         "fields": fields,
         "required_changes": clean_required,
     }
@@ -4187,6 +5102,99 @@ def _validate_rows(rows: Sequence[Any]) -> list[Any]:
     result = list(rows)
     _serialize_json(result, "rows")
     return result
+
+
+def _validate_marketing_draft_edit(
+    source_headers: Sequence[Any],
+    source_rows: Sequence[Any],
+    edited_headers: Sequence[Any],
+    edited_rows: Sequence[Any],
+) -> None:
+    """Restrict marketing edits to supported copy fields on existing posts."""
+
+    normalized_source_headers = list(
+        require_supported_calendar_headers(source_headers)
+    )
+    normalized_edited_headers = list(
+        require_supported_calendar_headers(edited_headers)
+    )
+    if normalized_edited_headers != normalized_source_headers:
+        raise StoreConflict("Marketing draft headers cannot be changed.")
+    if len(edited_rows) != len(source_rows):
+        raise StoreConflict("Marketing draft posts cannot be added or removed.")
+    if list(edited_rows) == list(source_rows):
+        raise StoreConflict("The marketing draft has no content changes to save.")
+
+    editable_indexes = {
+        normalized_source_headers.index(field)
+        for field in REVISION_FIELDS
+        if field in normalized_source_headers
+    }
+    format_index = normalized_source_headers.index("Format")
+    script_index = (
+        normalized_source_headers.index("Reel Script")
+        if "Reel Script" in normalized_source_headers
+        else None
+    )
+    expected_columns = len(normalized_source_headers)
+    for row_index, (source_row, edited_row) in enumerate(
+        zip(source_rows, edited_rows)
+    ):
+        source_is_content = (
+            isinstance(source_row, list) and len(source_row) == expected_columns
+        )
+        edited_is_content = (
+            isinstance(edited_row, list) and len(edited_row) == expected_columns
+        )
+        if source_is_content != edited_is_content:
+            raise StoreConflict(
+                f"Marketing draft row {row_index + 1} changed its structure."
+            )
+        if not source_is_content:
+            if edited_row != source_row:
+                raise StoreConflict(
+                    "Only content-post copy fields can be edited in a marketing draft."
+                )
+            continue
+        changed_indexes = {
+            index
+            for index, (before, after) in enumerate(zip(source_row, edited_row))
+            if before != after
+        }
+        if not changed_indexes.issubset(editable_indexes):
+            raise StoreConflict(
+                "Only Content Idea, SEO Keyword Focus, CTA, Caption, and "
+                "Reel Script may be edited in a marketing draft."
+            )
+        for changed_index in changed_indexes:
+            changed_value = edited_row[changed_index]
+            if not isinstance(changed_value, str) or not changed_value.strip():
+                raise StoreConflict(
+                    "Edited marketing copy must be non-empty text."
+                )
+        if (
+            script_index is not None
+            and script_index in changed_indexes
+            and str(source_row[format_index]).strip().casefold()
+            not in REEL_SCRIPT_FORMATS
+        ):
+            raise StoreConflict(
+                "Reel Script can be edited only for Reel or Video posts."
+            )
+        if script_index is not None:
+            is_reel = (
+                str(source_row[format_index]).strip().casefold()
+                in REEL_SCRIPT_FORMATS
+            )
+            edited_script = str(edited_row[script_index]).strip()
+            if not is_reel and edited_script != REEL_SCRIPT_NOT_APPLICABLE:
+                raise StoreConflict(
+                    "Non-Reel posts must keep Reel Script as Not applicable."
+                )
+            if is_reel and edited_script.casefold() in {
+                "n/a", "na", "-", REEL_SCRIPT_NOT_APPLICABLE.casefold()
+            }:
+                raise StoreConflict("Reel and Video posts require a usable Reel Script.")
 
 
 def _validate_status(value: str) -> str:
@@ -4405,6 +5413,10 @@ def _design_brief_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "post_number": row["post_number"],
         "row_index": row["row_index"],
         "format": row["format"],
+        "brief_version": row["brief_version"],
+        "parent_design_brief_id": row["parent_design_brief_id"],
+        "revision_type": row["revision_type"],
+        "revision_note": row["revision_note"],
         "brief": _deserialize_json(row["brief_json"]),
         "generation_metadata": _deserialize_json(row["generation_metadata_json"]),
         "created_at": row["created_at"],
@@ -4473,6 +5485,16 @@ def _design_approval_from_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _senior_change_request_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    posts = _deserialize_json(row["posts_json"])
+    if not posts and row["scope"] == "specific_post":
+        # Defensive projection for any hand-built/partial-v11 database. Normal
+        # migrations populate this value, while legacy scalar reads remain intact.
+        posts = [
+            {
+                "post_number": row["post_number"],
+                "row_index": row["row_index"],
+            }
+        ]
     return {
         "id": row["id"],
         "campaign_id": row["campaign_id"],
@@ -4481,6 +5503,8 @@ def _senior_change_request_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "scope": row["scope"],
         "post_number": row["post_number"],
         "row_index": row["row_index"],
+        "posts": posts,
+        "post_numbers": [item["post_number"] for item in posts],
         "fields": _deserialize_json(row["fields_json"]),
         "required_changes": row["required_changes"],
         "created_at": row["created_at"],

@@ -98,6 +98,45 @@ def test_metrics_are_normalized_and_recommended():
     assert "High engagement" in recommend_next_action(summary)
 
 
+def test_meta_v26_media_views_and_reaction_breakdown_are_normalized():
+    summary = summarize_performance(
+        {
+            "data": [
+                {"name": "post_media_view", "values": [{"value": 100}]},
+                {"name": "post_clicks", "values": [{"value": 4}]},
+                {
+                    "name": "post_reactions_by_type_total",
+                    "values": [{"value": {"like": 3, "love": 2}}],
+                },
+            ]
+        }
+    )
+
+    assert summary["impressions"] == 100
+    assert summary["clicks"] == 4
+    assert summary["reactions"] == 5
+    assert summary["engagement"] == 9
+    assert summary["engagement_rate"] == 9
+
+
+def test_pre_normalized_summary_is_not_zeroed_when_saved_again():
+    summary = summarize_performance(
+        {
+            "impressions": 50,
+            "clicks": 2,
+            "reactions": 3,
+            "engagement": 5,
+            "engagement_rate": 10,
+        }
+    )
+
+    assert summary["impressions"] == 50
+    assert summary["clicks"] == 2
+    assert summary["reactions"] == 3
+    assert summary["engagement"] == 5
+    assert summary["engagement_rate"] == 10
+
+
 def test_store_persists_metrics_for_published_job(tmp_path):
     db = tmp_path / "marketing.sqlite3"
     _seed_approved_database(db)
@@ -132,7 +171,7 @@ def test_store_persists_metrics_for_published_job(tmp_path):
             ]
         },
     )
-    assert saved[0]["metric_window"] == "24h"
+    assert saved["metric_window"] == "24h"
     summary = store.get_campaign_metrics_summary("campaign-1", metric_window="24h")
     assert summary[0]["impressions"] == 2000
     assert summary[0]["engagement"] == 120

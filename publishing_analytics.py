@@ -19,6 +19,10 @@ def _to_float(value: Any, *, default: float = 0.0) -> float:
 
 def normalize_metric_value(value: Any, *, default: float = 0.0) -> float:
     """Convert raw API values into a non-negative numeric metric."""
+    if isinstance(value, Mapping):
+        return sum(normalize_metric_value(item) for item in value.values())
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return sum(normalize_metric_value(item) for item in value)
     amount = _to_float(value, default=default)
     if amount < 0:
         return 0.0
@@ -27,31 +31,6 @@ def normalize_metric_value(value: Any, *, default: float = 0.0) -> float:
 
 def normalize_insights_payload(payload: Any) -> dict[str, float]:
     """Normalize a Meta-like insights payload to a stable dict."""
-    if not isinstance(payload, Mapping):
-        return {
-            "impressions": 0.0,
-            "reach": 0.0,
-            "clicks": 0.0,
-            "saves": 0.0,
-            "shares": 0.0,
-            "comments": 0.0,
-            "reactions": 0.0,
-            "engagement_rate": 0.0,
-        }
-
-    data = payload.get("data") if isinstance(payload, Mapping) else None
-    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)):
-        return {
-            "impressions": 0.0,
-            "reach": 0.0,
-            "clicks": 0.0,
-            "saves": 0.0,
-            "shares": 0.0,
-            "comments": 0.0,
-            "reactions": 0.0,
-            "engagement_rate": 0.0,
-        }
-
     values: dict[str, float] = {
         "impressions": 0.0,
         "reach": 0.0,
@@ -62,6 +41,23 @@ def normalize_insights_payload(payload: Any) -> dict[str, float]:
         "reactions": 0.0,
         "engagement_rate": 0.0,
     }
+    if not isinstance(payload, Mapping):
+        return values
+
+    data = payload.get("data")
+    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)):
+        direct_aliases = {
+            "views": "impressions",
+            "media_view": "impressions",
+            "saved": "saves",
+            "likes": "reactions",
+        }
+        for raw_name, raw_value in payload.items():
+            name = str(raw_name or "").strip().casefold()
+            key = direct_aliases.get(name, name)
+            if key in values:
+                values[key] = normalize_metric_value(raw_value)
+        data = ()
 
     for item in data:
         if not isinstance(item, Mapping):
@@ -84,11 +80,27 @@ def normalize_insights_payload(payload: Any) -> dict[str, float]:
         normalized_name = normalized_name.replace("_unique", "")
         normalized_name = normalized_name.strip("_")
 
-        if normalized_name in {"impressions", "reach", "clicks", "saves", "shares", "comments", "reactions"}:
-            key = normalized_name
-        elif normalized_name == "engaged_users":
-            key = "engagement_rate"
-        elif normalized_name in {"engagement", "engagement_rate"}:
+        if normalized_name in {
+            "impressions",
+            "views",
+            "media_view",
+            "reach",
+            "clicks",
+            "saves",
+            "saved",
+            "shares",
+            "comments",
+            "reactions",
+            "likes",
+        }:
+            aliases = {
+                "views": "impressions",
+                "media_view": "impressions",
+                "saved": "saves",
+                "likes": "reactions",
+            }
+            key = aliases.get(normalized_name, normalized_name)
+        elif normalized_name == "engagement_rate":
             key = "engagement_rate"
         else:
             key = None

@@ -63,7 +63,7 @@ Set these Railway variables:
 - `CALENDAR_GENERATION_PROVIDER=groq`
 - `GEMINI_IMAGE_MODEL=gemini-3.1-flash-lite-image`
 - Supabase variables from section 2
-- `META_GRAPH_API_VERSION=v25.0`
+- `META_GRAPH_API_VERSION=v26.0`
 
 For scheduled publishing on the single-instance POC:
 

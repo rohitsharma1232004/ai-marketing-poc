@@ -198,7 +198,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--api-version",
         default=os.getenv("META_GRAPH_API_VERSION", DEFAULT_META_GRAPH_API_VERSION),
-        help="Pinned Meta Graph API version, e.g. v25.0",
+        help="Pinned Meta Graph API version, e.g. v26.0",
     )
     return parser
 
